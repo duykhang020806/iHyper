@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.idroid.panel">
+    package="dev.ihyper.panel">
     <!-- No versionCode or versionName here: scripts/build-apk.sh takes them from git. -->
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="33" />
@@ -20,7 +20,7 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
-        android:label="iDroid"
+        android:label="iHyper"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:extractNativeLibs="true"
@@ -46,25 +46,25 @@
             android:name=".SettingsActivity"
             android:exported="false"
             android:label="@string/settings_title"
-            android:theme="@style/Theme.Idroid"
-            android:taskAffinity="dev.idroid.panel.settings"
+            android:theme="@style/Theme.Ihyper"
+            android:taskAffinity="dev.ihyper.panel.settings"
             android:screenOrientation="portrait" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"
-            android:theme="@style/Theme.Idroid"
+            android:theme="@style/Theme.Ihyper"
             android:screenOrientation="portrait" />
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"
-            android:authorities="dev.idroid.panel.logs"
+            android:authorities="dev.ihyper.panel.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
         <service
             android:name=".DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
-        <!-- IPA files shared to iDroid or opened with it: installed in iOS (Installer).
+        <!-- IPA files shared to iHyper or opened with it: installed in iOS (Installer).
              File managers give IPA files whatever type they like; these are the ones seen,
              and the activity looks at the name (Installer at the contents). -->
         <activity

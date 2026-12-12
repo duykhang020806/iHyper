@@ -6,7 +6,7 @@
     <!-- The settings and the first-run guide: black with the app's palette, and the app's own
          dialog style. Widgets the screens create by hand (Switch, SeekBar, ProgressBar,
          AlertDialog) take their colours from here, so none falls back to the system's accent. -->
-    <style name="Theme.Idroid" parent="@android:style/Theme.Material.NoActionBar">
+    <style name="Theme.Ihyper" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/bg</item>
         <item name="android:colorBackground">@color/bg</item>
         <item name="android:statusBarColor">@color/bg</item>
@@ -18,6 +18,6 @@
         <item name="android:colorControlNormal">@color/text_secondary</item>
         <item name="android:textColorPrimary">@color/text_primary</item>
         <item name="android:textColorSecondary">@color/text_secondary</item>
-        <item name="android:alertDialogTheme">@style/Idroid.Dialog</item>
+        <item name="android:alertDialogTheme">@style/Ihyper.Dialog</item>
     </style>
 </resources>

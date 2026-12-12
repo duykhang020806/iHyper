@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#000000</color>
+    <color name="ic_launcher_background">#080D1A</color>
 
     <!-- The app's one palette: SettingsActivity, SetupActivity and every dialog. A screen
          names a role, never a raw colour, so the whole app can change together. -->
@@ -9,8 +9,8 @@
     <color name="line">#FF38383A</color>
     <color name="text_primary">#FFF5F5F7</color>
     <color name="text_secondary">#FF8E8E93</color>
-    <color name="accent">#FF3DDC84</color>
-    <color name="ok">#FF3DDC84</color>
+    <color name="accent">#FF38BDF8</color>
+    <color name="ok">#FF34D399</color>
     <color name="warn">#FFFFB340</color>
     <color name="error">#FFFF453A</color>
 

@@ -145,16 +145,17 @@ run_remote() {
   if [ "$mode" = su ]; then
     tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "su -c \"eval \\\"\\\$(echo $b64 | base64 -d)\\\"\""
   else
-    tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "run-as dev.idroid.panel sh -c 'eval \"\$(echo $b64 | base64 -d)\"'"
+    tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "run-as ${IDROID_PKG:-dev.ihyper.panel} sh -c 'eval \"\$(echo $b64 | base64 -d)\"'"
   fi
 }
 
+APP_PKG=${IDROID_PKG:-dev.ihyper.panel}
 if adb -s "$SERIAL" shell "su -c true" >/dev/null 2>&1; then
-  run_remote su /data/data/dev.idroid.panel/files
-elif adb -s "$SERIAL" shell "run-as dev.idroid.panel true" >/dev/null 2>&1; then
+  run_remote su "/data/data/$APP_PKG/files"
+elif adb -s "$SERIAL" shell "run-as $APP_PKG true" >/dev/null 2>&1; then
   run_remote run-as files
 else
-  echo "error: neither root (su) nor debuggable app (run-as dev.idroid.panel) is available on $SERIAL" >&2
+  echo "error: neither root (su) nor debuggable app (run-as $APP_PKG) is available on $SERIAL" >&2
   exit 1
 fi
 
