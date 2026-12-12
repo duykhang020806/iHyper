@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -260,5 +261,45 @@ func TestPruneLaunchdCache(t *testing.T) {
 	os.Remove(filepath.Join(xpcDir, ".launchd.pruned"))
 	if err := pruneLaunchdCache(root); err != nil {
 		t.Fatalf("re-prune from .orig: %v", err)
+	}
+}
+
+func TestEnsureGlobals(t *testing.T) {
+	root := t.TempDir()
+	user := filepath.Join(root, userGlobalsPath)
+	if err := os.MkdirAll(filepath.Dir(user), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(user, map[string]any{"AppleLanguages": []any{"vi-VN"}, "AppleLocale": "vi_VN"}); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := ensureGlobals(root)
+	if err != nil || !changed {
+		t.Fatalf("first: %v %v", changed, err)
+	}
+	read := func(path string) map[string]any {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var prefs map[string]any
+		if _, err := plist.Unmarshal(b, &prefs); err != nil {
+			t.Fatal(err)
+		}
+		return prefs
+	}
+	prefs := read(user)
+	if fmt.Sprint(prefs["CFNetworkHTTP3Override"]) != "2" || prefs["AppleLocale"] != "vi_VN" {
+		t.Errorf("user globals = %v", prefs)
+	}
+	if langs, _ := prefs["AppleLanguages"].([]any); len(langs) != 1 || langs[0] != "vi-VN" {
+		t.Errorf("AppleLanguages = %v", prefs["AppleLanguages"])
+	}
+	if managed := read(filepath.Join(root, managedGlobalsPath)); managed["CAEnableDeepFramebuffer"] != false {
+		t.Errorf("managed globals = %v", managed)
+	}
+	if changed, err := ensureGlobals(root); err != nil || changed {
+		t.Errorf("second call expected no-op, got %v %v", changed, err)
 	}
 }

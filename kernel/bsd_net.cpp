@@ -885,8 +885,11 @@ Sys necp_action(const uint64_t* a) {
   if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(a[4], size)) return Sys::fail(d::EFAULT_);
   if (a[1] == 9) {  // COPY_INTERFACE
-    struct Interface {
-      char name[16];
+    // struct necp_interface_details begins with IFXNAMSIZ (24 bytes), not 16: with 16,
+    // fields after name sit 8 bytes early and Network.framework reads en0's functional type (3)
+    // as its index, causing QUIC path selection to fail ("if_indextoname failed for index 3").
+    struct __attribute__((packed)) Interface {
+      char name[24];
       uint32_t index, generation, type, delegate, flags, mtu;
     };
     if (a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
@@ -1216,11 +1219,13 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
+      // QUIC (HTTP/3, UDP to 443) completes its handshake and then stalls waiting on NECP flow
+      // registrations. Returning ENETUNREACH immediately across all guest processes (IPv4 and
+      // IPv6) lets CFNetwork fall back to TCP/h2 without waiting out a 5-60s QUIC timeout.
+      uint16_t port = dst.storage.ss_family == AF_INET    ? reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port
+                      : dst.storage.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6*>(dst.ptr())->sin6_port
+                                                          : 0;
+      if (!e && port == htons(443)) {
         int type;
         socklen_t length = sizeof type;
         if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)

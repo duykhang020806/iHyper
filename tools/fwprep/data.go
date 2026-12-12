@@ -96,14 +96,8 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	} else if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), map[string]any{"SBDontLockEver": true}); err != nil {
 		return err
 	}
-	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour
-	// (HasExtendedColorDisplay), so without this Core Animation composites into a deep one,
-	// RGB10A8_2P_XR10 with its alpha in a plane of its own ('b3a8'; CADeviceUseCIF10): its
-	// pipelines read that plane in place (luma_boost_lph, fixed_frag_lph_c), which a GPU
-	// without VK_EXT_attachment_feedback_loop_layout cannot, and the display shows its 10-bit
-	// words as 8-bit ones. Also written by the app at every boot (GuestFiles.java), for a
-	// Data volume made before.
-	if err := writePlist(filepath.Join(managed, ".GlobalPreferences.plist"), map[string]any{"CAEnableDeepFramebuffer": false}); err != nil {
+	// Apply managed 8-bit framebuffer preference and disable CFNetwork HTTP/3 on user domain.
+	if _, err := ensureGlobals(root); err != nil {
 		return err
 	}
 	if err := stageSystemApps(root); err != nil {
@@ -344,4 +338,52 @@ func dataCmd(args []string) error {
 		usage()
 	}
 	return prepareData(*root, *ikernel, *lockscreen)
+}
+
+const managedGlobalsPath = "private/var/Managed Preferences/mobile/.GlobalPreferences.plist"
+
+const userGlobalsPath = "private/var/mobile/Library/Preferences/.GlobalPreferences.plist"
+
+// CAEnableDeepFramebuffer false: keeps Core Animation in an 8-bit BGRA framebuffer instead of
+// RGB10A8_2P_XR10 with an in-place alpha plane.
+var managedGlobals = map[string]any{"CAEnableDeepFramebuffer": false}
+
+// CFNetworkHTTP3Override 2: forces CFNetwork to use HTTP/2 over TCP instead of attempting QUIC
+// first (which fails -1004 after UDP:443 ENETUNREACH in ikernel).
+var userGlobals = map[string]any{"CFNetworkHTTP3Override": 2}
+
+// ensureGlobals updates managed and user global preferences while keeping unrelated keys and
+// rewriting existing files in place so user.idroid owner metadata survives.
+func ensureGlobals(root string) (bool, error) {
+	a, err := ensurePrefs(filepath.Join(root, managedGlobalsPath), managedGlobals)
+	if err != nil {
+		return a, err
+	}
+	b, err := ensurePrefs(filepath.Join(root, userGlobalsPath), userGlobals)
+	return a || b, err
+}
+
+func ensurePrefs(path string, values map[string]any) (bool, error) {
+	prefs := map[string]any{}
+	if b, err := os.ReadFile(path); err == nil {
+		if _, err := plist.Unmarshal(b, &prefs); err != nil || prefs == nil {
+			prefs = map[string]any{}
+		}
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+	changed := false
+	for k, v := range values {
+		if have, ok := prefs[k]; !ok || fmt.Sprint(have) != fmt.Sprint(v) {
+			prefs[k] = v
+			changed = true
+		}
+	}
+	if !changed {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false, err
+	}
+	return true, writePlist(path, prefs)
 }

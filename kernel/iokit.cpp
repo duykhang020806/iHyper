@@ -799,6 +799,30 @@ void size_disk() {
   }
 }
 
+// Match product/artwork-device-subtype to a known iPhone panel resolution so UIKit's
+// STUIStatusBar finds a visual provider matching the active width and cutout geometry.
+void panel_artwork() {
+  struct Panel { uint32_t width, height, subtype; };
+  static constexpr Panel kPanels[] = {
+      {750, 1334, 1334},  {828, 1792, 1792},  {1080, 2340, 2340}, {1125, 2436, 2436},
+      {1170, 2532, 2532}, {1179, 2556, 2556}, {1242, 2688, 2688}, {1284, 2778, 2778},
+      {1290, 2796, 2796},
+  };
+  uint32_t subtype = 0;
+  for (const Panel& p : kPanels)
+    if (p.width == kPanelWidth && p.height == kPanelHeight) subtype = p.subtype;
+  if (!subtype) return;
+  for (auto& n : g_nodes) {
+    if (n.name != "product") continue;
+    for (auto& kv : n.props.dict)
+      if (kv.first == "artwork-device-subtype" && kv.second.t == Value::kData &&
+          kv.second.s.size() == sizeof subtype) {
+        kv.second.s.assign(reinterpret_cast<const char*>(&subtype), sizeof subtype);
+        return;
+      }
+  }
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -830,6 +854,7 @@ void load() {
           v.s[0] = static_cast<char>(identity::display_scale());
     }
   }
+  panel_artwork();
   sync_display_timing();
   size_disk();
   add_virtual_services();

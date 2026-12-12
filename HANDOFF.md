@@ -1,6 +1,6 @@
 # HANDOFF.md — Agent-to-Agent Session Handoff
 
-**Last Updated:** 2026-12-12 22:45 (+07:00)
+**Last Updated:** 2026-12-12 23:15 (+07:00)
 **Updated By:** Google Antigravity
 **Active Branch:** `ihyper` (tracking `origin/ihyper` at `https://github.com/duykhang020806/iHyper.git`)
 **Base Upstream Commit:** `bb5e85dde574eee6d9bfb25d044f6c4ae754efa7` (`v0.6`)
@@ -8,6 +8,9 @@
 ---
 
 ## 1. Current State Summary
+- **Branch-only CI testing (`gh` CLI workflow ready, no release tag spam):**
+  - `T-018` (`DONE`): Ported safe networking & display stability improvements from `castorifet/SukiDroid` (`COPY_INTERFACE` 24-byte `IFXNAMSIZ` packed struct, IPv4+IPv6 UDP:443 `ENETUNREACH` across all guest processes, `CFNetworkHTTP3Override=2` via `fwprep ensureGlobals`, and `iokit::panel_artwork()` for `--panel` status bar compatibility). Deliberately skipped `0xkabeno2/iDroid-Lite` transparency/motion cuts (`DEC-005`) and `crisazas/DarwinKMS` commits already merged into `v0.6` (`1e112cf`, `543a957`, `7b7fea0`, `abdb4e0`, `0aeb77c`, `aa5dbbc`).
+  - `T-019` (`DONE`): Tested enabling Dynamic Island (`artwork-device-subtype=2556`, `--panel 1179x2556`, `YlEtTtHlNesRBMal1CqRaA=1`, `ProductType=iPhone15,2` in `MobileGestalt.plist`) on `dev.ihyper.panel`. Status bar shifted to Island margins cleanly, while Lock Screen Timer Live Activities remained Lock-Screen-only (`SBSystemAperture` did not spawn on `iPhone14,7` `D27AP` firmware). Restored `dev.ihyper.panel` cleanly back to working stock `iPhone14,7` configuration.
 - **Side-by-Side Device Verification & Release `v0.6.0.1` -> `v0.6.0.2` (`T-009`..`T-014` DONE):**
   - Published `v0.6.0.1` (`48988939247`) cleanly via Ubuntu 24.04 GitHub Actions (`iHyper-v0.6.0.1.apk`, `23,131,228` bytes, `sha256:30e418dc8c5c0db98f420a5c908a9bce9359117a698a2b6640d8f6880484029d`).
   - Installed `dev.ihyper.panel` (`versionCode=322`) alongside `dev.idroid.panel` (`versionCode=310`) on Redmi Turbo 4 Pro (`20485178`), full iOS 27.2.1 firmware installed (`39G` free on `/data/user/0`).
