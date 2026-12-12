@@ -12,6 +12,10 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#ifdef __ANDROID__
+#include <sched.h>
+#include <sys/resource.h>
+#endif
 #include <sys/wait.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -138,6 +142,77 @@ void set_comm(Proc& p, const char* full_path) {
   const char* base = strrchr(full_path, '/');
   snprintf(p.comm, sizeof p.comm, "%s", base ? base + 1 : full_path);
 }
+
+#ifdef __ANDROID__
+// Classify guest processes by UI latency sensitivity on big.LITTLE Android SoCs.
+// Compositor and foreground apps inherit P-core pinning and negative nice across spawned
+// threads; background app extensions (.appex) and indexers take low priority to avoid
+// preempting UI or gpu-host during animations.
+void apply_process_placement(const char* path) {
+  static bool inited = false;
+  static bool has_p_cores = false;
+  static cpu_set_t p_mask;
+  if (!inited) {
+    inited = true;
+    CPU_ZERO(&p_mask);
+    long top_khz = 0;
+    long max_khz[16]{};
+    int ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+    if (ncpu > 16) ncpu = 16;
+    for (int i = 0; i < ncpu; ++i) {
+      char fp[128];
+      snprintf(fp, sizeof fp, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+      FILE* f = fopen(fp, "r");
+      if (!f) continue;
+      if (fscanf(f, "%ld", &max_khz[i]) != 1) max_khz[i] = 0;
+      fclose(f);
+      if (max_khz[i] > top_khz) top_khz = max_khz[i];
+    }
+    int p_count = 0;
+    long min_khz = top_khz;
+    for (int i = 0; i < ncpu; ++i)
+      if (max_khz[i] > 0 && max_khz[i] < min_khz) min_khz = max_khz[i];
+    if (top_khz > min_khz + min_khz / 10) {
+      for (int i = 0; i < ncpu; ++i) {
+        if (max_khz[i] > min_khz + min_khz / 20) {
+          CPU_SET(i, &p_mask);
+          ++p_count;
+        }
+      }
+      has_p_cores = (p_count >= 4);
+    }
+  }
+
+  const char* slash = strrchr(path, '/');
+  const char* base = slash ? slash + 1 : path;
+  if (strcmp(base, "backboardd") == 0 || strcmp(base, "SpringBoard") == 0) {
+    setpriority(PRIO_PROCESS, 0, -6);
+    if (has_p_cores) sched_setaffinity(0, sizeof p_mask, &p_mask);
+    return;
+  }
+  if (strstr(path, ".app/") != nullptr && strstr(path, ".appex/") == nullptr) {
+    setpriority(PRIO_PROCESS, 0, -3);
+    if (has_p_cores) sched_setaffinity(0, sizeof p_mask, &p_mask);
+    return;
+  }
+  static constexpr const char* kBackground[] = {
+      "photoanalysisd", "mediaanalysisd", "mds_stores", "suggestd",
+      "duetexpertd",    "knowledge-agent", "mobileassetd", "chronod",
+      "mediaparserd",   "triald",          "voiced",     "assistantd",
+  };
+  bool bg = (strstr(path, ".appex/") != nullptr) ||
+            (strncmp(base, "WidgetRenderer", 14) == 0);
+  if (!bg) {
+    for (const char* name : kBackground) {
+      if (strcmp(base, name) == 0) {
+        bg = true;
+        break;
+      }
+    }
+  }
+  if (bg) setpriority(PRIO_PROCESS, 0, 4);
+}
+#endif
 
 // An exec of a running process (not a spawned child's first image): NOTE_EXEC.
 void note_exec() {
@@ -384,6 +459,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     shm::wait(&self().suspend_seq, seq, -1);
   }
 
+#ifdef __ANDROID__
+  apply_process_placement(path_buf);
+#endif
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", path_buf, (unsigned long long)dyld.entry,
        (unsigned long long)sp);
   threads::GuestRegs r{};

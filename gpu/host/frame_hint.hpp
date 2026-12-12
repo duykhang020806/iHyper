@@ -149,23 +149,37 @@ class FrameHint {
     return read_comm(tid, comm) && strncmp(comm, "reims-vgpu", 10) == 0;
   }
 
-  // In production ADPF, skip heavy background shader-compile/pool threads (`reims-vgpu.grap`).
+  // In production ADPF, skip heavy background shader-compile workers (`reims-vgpu.cmp-`) and any
+  // remaining uncategorized `reims-vgpu.grap` maintenance threads.
   static bool worker_thread(int32_t tid) {
     char comm[16] = {};
-    return read_comm(tid, comm) && strncmp(comm, "reims-vgpu.grap", 15) == 0;
+    if (!read_comm(tid, comm)) return false;
+    return strncmp(comm, "reims-vgpu.cmp-", 15) == 0 ||
+           strncmp(comm, "reims-vgpu.grap", 15) == 0;
   }
 
-  // Critical Vulkan submission/completion and presentation threads that form the 120 Hz path
-  // alongside `self` (so all 5 fit within HyperOS's max_threads = 5 graphics-pipeline cap).
-  static bool critical_render_thread(int32_t tid) {
+  // Tiered critical-thread priority for platforms with strict ADPF thread caps (HyperOS = 5):
+  //   1: Vulkan submission, fence completion, and window present threads
+  //   2: Guest command queue and ring0 decoders
+  //   3: Secondary presentation / IPC / rt completion helpers
+  // `m2v-blocks` is excluded from critical tiers so it never consumes a scarce ADPF slot.
+  static int critical_tier(int32_t tid) {
     char comm[16] = {};
-    if (!read_comm(tid, comm)) return false;
-    return strncmp(comm, "m2v-submit", 10) == 0 ||
-           strncmp(comm, "m2v-complete", 12) == 0 ||
-           strncmp(comm, "reims-vgpu.wind", 15) == 0 ||
-           strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
-           strncmp(comm, "reims-vgpu.disp", 15) == 0 ||
-           strncmp(comm, "m2v-blocks", 10) == 0;
+    if (!read_comm(tid, comm)) return 0;
+    if (strncmp(comm, "m2v-submit", 10) == 0 ||
+        strncmp(comm, "m2v-complete", 12) == 0 ||
+        strncmp(comm, "reims-vgpu.wind", 15) == 0)
+      return 1;
+    if (strncmp(comm, "reims-vgpu.q-", 13) == 0 ||
+        strncmp(comm, "reims-vgpu.rng", 14) == 0)
+      return 2;
+    if (strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
+        strncmp(comm, "reims-vgpu.ctrl", 15) == 0 ||
+        strncmp(comm, "reims-vgpu.rfsh", 15) == 0 ||
+        strncmp(comm, "ImageReader-", 12) == 0 ||
+        strncmp(comm, "gpuh-", 5) == 0)
+      return 3;
+    return 0;
   }
 
   // Whether the hint service's functions and manager are here: looked up once.
@@ -263,22 +277,26 @@ class FrameHint {
     }
 
     if (production_) {
-      // Prioritize `self` + critical Vulkan render/completion/window threads (`m2v-submit`,
-      // `m2v-complete`, `reims-vgpu.wind`, `reims-vgpu.rt-h`) so HyperOS's 5-thread cap boosts
-      // the active frame pipeline while excluding `reims-vgpu.grap` shader-compile workers.
+      // Prioritize `self` + Tier 1 Vulkan/window threads + Tier 2 queue/ring0 decoders + Tier 3
+      // helpers so HyperOS's 5-thread cap boosts the true critical path without letting `m2v-blocks`
+      // or shader-compile workers (`reims-vgpu.cmp-`) consume scarce ADPF slots.
       const int32_t self = seams_.self();
-      std::vector<int32_t> critical, other;
+      std::vector<int32_t> tier1, tier2, tier3, other;
       std::vector<int32_t> focused;
       for (int32_t tid : preferred()) {
         if (tid == self) {
           focused.push_back(tid);
-        } else if (critical_render_thread(tid)) {
-          critical.push_back(tid);
-        } else if (!worker_thread(tid)) {
-          other.push_back(tid);
+        } else {
+          const int tier = critical_tier(tid);
+          if (tier == 1) tier1.push_back(tid);
+          else if (tier == 2) tier2.push_back(tid);
+          else if (tier == 3) tier3.push_back(tid);
+          else if (!worker_thread(tid)) other.push_back(tid);
         }
       }
-      focused.insert(focused.end(), critical.begin(), critical.end());
+      focused.insert(focused.end(), tier1.begin(), tier1.end());
+      focused.insert(focused.end(), tier2.begin(), tier2.end());
+      focused.insert(focused.end(), tier3.begin(), tier3.end());
       focused.insert(focused.end(), other.begin(), other.end());
       if (!focused.empty()) {
         constexpr size_t kProductionMaxThreads = 12;
