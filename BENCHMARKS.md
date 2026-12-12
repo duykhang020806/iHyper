@@ -46,10 +46,24 @@ All overrides were tested temporarily via `files/ikernel.args` / `files/gpu-host
    - `control_center_liquid_glass`: **64.4 FPS**, **med `8.33 ms`, `>16.8ms=2/37`** (cut CC median frame time from `24.98 ms` to `8.33 ms`)
    - `status_bar_pulldown`: **64.9 FPS**, **med `8.33 ms`, `>16.8ms=2/27`** (post-swipe settle still had `191.8–241.9 ms` hint spike)
    - `settings_open_close`: **26.1 FPS**, med `8.33 ms`, p95 `191.49 ms`; `safari_tabs_open_close`: **19.9 FPS**, med `24.98 ms`
-   - **Visual check:** Today View widgets (`today_ca_blur.png`) rendered crisply with zero corruption.
+   - **Visual Check:** Today View widgets (`today_ca_blur.png`) rendered crisply with zero corruption.
 3. **`rb_gpu` (`RB_DISABLE_GPU=0` alone) & `all_gpu` (`RB_DISABLE_GPU=0` + `CA_DISABLE_COMPUTE_BLUR=0` + `CA_DISABLE_BACKDROP_COMPUTE=0`):**
    - Under `all_gpu`: `control_center_liquid_glass` hit **108.9 FPS**, med `8.33 ms`, p95 `16.65 ms`, **max `24.98 ms`, `>16.8ms=1/39`, `>33.5ms=0`**; `settings_open_close` rose to **44.5 FPS** (`med 8.33 ms`).
-   - **Critical Visual Finding (`RB_DISABLE_GPU=0`):** `WidgetRenderer_` fails `primitive_color_fragment` and `primitive_gradient_fragment` with `Unsupported(DualSourceBlending, MaxFragmentDualSrcAttachments required: 2, available: 1)` on Adreno 825, causing **missing text in Today View News widget (`today_all_gpu.png`)** while Control Center (`cc_all_gpu.png`) renders normally. Control Center & Home benefit dramatically if the 2-attachment dual-source refusal in `metal2vulkan` is resolved or isolated.
+   - **Critical Visual Finding (`RB_DISABLE_GPU=0`):** `WidgetRenderer_` fails `primitive_color_fragment` and `primitive_gradient_fragment` with `DualSourceBlending (MaxFragmentDualSrcAttachments required: 2, available: 1)` on Adreno 825, causing **missing text in Today View News widget (`today_all_gpu.png`)** while Control Center (`cc_all_gpu.png`) renders normally.
+
+### Run 1 — `iHyper` (`dev.ihyper.panel` `v0.6.0.1` + `WidgetRenderer*` isolation verification)
+- **Date / Agent:** 2026-12-12 | Google Antigravity (`20485178`)
+- **Build / Version:** `iHyper-v0.6.0.1.apk` (`versionName=0.6.0.1`, `versionCode=322`) installed side-by-side with `dev.idroid.panel` (`v0.6`, `310`), running full iOS 27.2.1 (`surface RAM 2048 MiB`, isolated `@ihyper-display` & `@dev.ihyper.panel.gpu`).
+- **Patch & Config Verification (`v0.6.0.1` default + `--guest-env-for WidgetRenderer*:RB_DISABLE_GPU=1`):**
+  - `metal2vulkan` patch `0039` eliminated `WidgetRenderer_` `primitive_color_fragment` failure; `primitive_gradient_fragment` still required `2` dual-src attachments, which `--guest-env-for WidgetRenderer*:RB_DISABLE_GPU=1` resolved completely (**`0` UI/WidgetRenderer pipeline refusals**, crisp News headlines verified in `today_ihyper_nofh_wfix.png`).
+  - Live `/proc/<gpu-host>/task/*/comm` inspection showed `max_threads = 5` on HyperOS (`SM8735`) with critical render/present threads `m2v-submit`, `m2v-complete`, `reims-vgpu.wind`, `reims-vgpu.rt-h`; prioritized explicitly in `v0.6.0.2` (`frame_hint.hpp`) alongside default `WidgetRenderer*:RB_DISABLE_GPU=1` in `Gpu.java`.
+- **Metrics (`bench_detail.py`, steady-state warmed with `ADPF` + `WidgetRenderer*:RB_DISABLE_GPU=1`):**
+  - `home_android_input`: **95.6 FPS**, med `8.33 ms`, p95 `16.65 ms`, max `33.30 ms`, `>16.8ms=1/125`
+  - `control_center_liquid_glass` (Liquid Glass): **107.7 FPS**, med `8.33 ms`, p95 `16.65 ms`, **max `16.65 ms`, `>16.8ms=0/52`** (vs `v0.6` baseline `40.8 FPS`, `med 24.98 ms`)
+  - `status_bar_pulldown`: `22.7 FPS` all (`25.7 FPS` active `<120ms`), med `24.98 ms` (`48.4 FPS` / med `8.33 ms` measured in preceding `--no-frame-hint` run)
+  - `settings_open_close`: **45.0 FPS** (`all <250ms`), **58.4 FPS** (`active <120ms`), med **`8.33 ms`**, p95 `58.28 ms` active (vs `v0.6` baseline `18.2 FPS`, med `54.12 ms`, p95 `183.16 ms`)
+- **Visual / Functional Check:** Control Center Liquid Glass + Today View News headlines + Home Screen all crisp; side-by-side coexistence with `dev.idroid.panel` confirmed (`39G` free).
+- **Verdict:** **KEEP** (`v0.6.0.2` integrates `--guest-env-for WidgetRenderer*:RB_DISABLE_GPU=1` in `Gpu.java` and exact 5-thread Vulkan/present ADPF priority in `frame_hint.hpp`).
 
 ---
 

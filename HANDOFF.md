@@ -1,6 +1,6 @@
 # HANDOFF.md — Agent-to-Agent Session Handoff
 
-**Last Updated:** 2026-12-12 22:00 (+07:00)
+**Last Updated:** 2026-12-12 22:45 (+07:00)
 **Updated By:** Google Antigravity
 **Active Branch:** `ihyper` (tracking `origin/ihyper` at `https://github.com/duykhang020806/iHyper.git`)
 **Base Upstream Commit:** `bb5e85dde574eee6d9bfb25d044f6c4ae754efa7` (`v0.6`)
@@ -8,23 +8,17 @@
 ---
 
 ## 1. Current State Summary
-- **Phase 3 Optimizations Implemented on `ihyper` (`eb41620`, `8dde1bd` — awaiting CI build & live ADB bench):**
-  - `gpu/patches/metal2vulkan/0038`: `StorageMode::Memoryless` non-sampled/non-compute/non-resolve attachments marked `TRANSIENT_ATTACHMENT` + `LAZILY_ALLOCATED` + interrupt-safe `STORE_OP_DONT_CARE`. Cargo tests (`pass` 3/3, `render_pass` 8/8, `floor` 48/48) passed locally.
-  - `gpu/patches/metal2vulkan/0039`: `BGRA10_XR` multi-attachment raster-order shader blend emulation (`ordered_shader_blend`) when `MaxFragmentDualSrcAttachments = 1` (Adreno 825), allowing `WidgetRenderer_` under `RB_DISABLE_GPU=0`. Cargo `check` passed (`0` errors).
-  - `gpu/host/frame_hint.hpp`: Production ADPF thread filtering (excludes `reims-vgpu.grap` shader compiler workers, caps active threads <= 12, uses 80% period target, clamps 3x period compile outlier spikes).
-  - `app/jni/display.c`: `ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE` when `g_rate >= 90 Hz`.
-  - `kernel/proc.*`, `kernel/main.cpp`: `--guest-env-for PROG:KEY=VAL` per-program env override support.
-  - `app/src/dev/ihyper/panel/Gpu.java`: Auto-enables `RB_DISABLE_GPU=0`, `CA_DISABLE_COMPUTE_BLUR=0`, `CA_DISABLE_BACKDROP_COMPUTE=0`, and `--surface-ram 2048` on qualifying Adreno (`SM8*` / `QCS8*`, non-Turnip, >= 7.5 GiB RAM); skips `-v` IPC timing overhead when `gpu-host.args` is empty.
-- **Independent `iHyper` Rebrand & CI Pipeline (`T-006`, `T-007`, `T-008` DONE):**
-  - Rebranded package ID (`dev.ihyper.panel`), display socket (`@ihyper-display`), GPU socket (`@dev.ihyper.panel.gpu`), app label (`iHyper`), update repo (`duykhang020806/iHyper`), palette (`#080D1A` / `#38BDF8` accent), custom geometric prism icons (`tools/gen_logo.py`, `assets/ihyper-logo.svg`, monochrome vector, `BootAnimation.java`), and dev/perf scripts (`PKG=${IDROID_PKG:-dev.ihyper.panel}`).
-  - Host Java tests (`TorchLinkTest`, `InstallJobsTest`, `BootStatsTest`, `ExitSummaryTest`, `PhoneDisplayTest`) compiled and passed locally on JDK 24 (`--release 8`).
-  - `.github/workflows/apk.yml` rewritten for public `ubuntu-24.04` runners, hydrating unmodified iOS-SDK guest Mach-O binaries from SHA256-verified `tiann/iDroid` `v0.6` APK, and publishing GitHub Releases on `v*` tags (with debug keystore fallback warning if `ANDROID_KEYSTORE` secret is unset).
+- **Side-by-Side Device Verification & Release `v0.6.0.1` -> `v0.6.0.2` (`T-009`..`T-014` DONE):**
+  - Published `v0.6.0.1` (`48988939247`) cleanly via Ubuntu 24.04 GitHub Actions (`iHyper-v0.6.0.1.apk`, `23,131,228` bytes, `sha256:30e418dc8c5c0db98f420a5c908a9bce9359117a698a2b6640d8f6880484029d`).
+  - Installed `dev.ihyper.panel` (`versionCode=322`) alongside `dev.idroid.panel` (`versionCode=310`) on Redmi Turbo 4 Pro (`20485178`), full iOS 27.2.1 firmware installed (`39G` free on `/data/user/0`).
+  - Live ADB verification (`Run 1` in `BENCHMARKS.md`):
+    - **`control_center_liquid_glass`**: **`107.7 FPS`** (`med 8.33 ms`, `p95 16.65 ms`, `max 16.65 ms`, `>16.8ms=0/52`) vs `v0.6` baseline `40.8 FPS`.
+    - **`home_android_input`**: **`95.6 FPS`** (`med 8.33 ms`, `>16.8ms=1/125`).
+    - **`settings_open_close`**: **`45.0 FPS`** (`58.4 FPS` active `<120ms`, `med 8.33 ms`) vs `v0.6` baseline `18.2 FPS` (`med 54.12 ms`).
+    - `--guest-env-for WidgetRenderer*:RB_DISABLE_GPU=1` eliminated `WidgetRenderer_` `primitive_gradient_fragment` refusal (`0` UI refusals, News headlines crisp in `today_ihyper_nofh_wfix.png`). Configured live inside `dev.ihyper.panel/files/ikernel.args` AND baked into `Gpu.java` + fixed 5-thread ADPF priority (`[self, m2v-submit, m2v-complete, reims-vgpu.wind, reims-vgpu.rt-h]`) in `frame_hint.hpp` for release `v0.6.0.2`.
 
 ---
 
 ## 2. Exact Next Steps for Next Agent (Codex or Antigravity)
-1. **Monitor GitHub Actions (`APK`, `GPU patches`, `Test`) & Push Release Tag `v0.6.0.1` (`T-009`):**
-   - Verify CI passes on `ihyper`, push release tag `v0.6.0.1`, confirm release APK appears on `https://github.com/duykhang020806/iHyper/releases`.
-2. **ADB Side-by-Side Install & Device Verification (`T-009`..`T-015`):**
-   - Download built `iHyper-v0.6.0.1.apk`, `adb -s 20485178 install` alongside `dev.idroid.panel`, verify Settings/About/launcher icon/boot animation/side-by-side isolation (`58G` free storage constraint on `20485178`).
-3. **Checkpoint (`TASKS.md`, `BENCHMARKS.md`, `HANDOFF.md`, `CHANGELOG.md`, `git commit -s`) after ADB verification.**
+1. **Monitor `tiann/iDroid` upstream (`T-017`)** using the `sync/*` branch workflow (`UPSTREAM.md`).
+2. **Optional `T-015` regression sweep:** Verify audio/haptics/camera/network edge cases under sustained sessions and configure persistent `ANDROID_KEYSTORE` GitHub secret before future releases so OTA upgrades install in-place without uninstalling.
