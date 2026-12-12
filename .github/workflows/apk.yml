@@ -42,8 +42,13 @@ jobs:
       - name: Toolchains
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q cmake ninja-build meson bison flex glslang-tools \
-            python3-mako python3-packaging python3-yaml pkg-config zip unzip curl
+          sudo apt-get remove -y -q meson 2>/dev/null || true
+          sudo apt-get install -y -q cmake ninja-build bison flex glslang-tools \
+            python3-pip python3-mako python3-packaging python3-yaml pkg-config zip unzip curl
+          python3 -m pip install --user --break-system-packages 'meson>=1.7.0' mako packaging pyyaml
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          PATH="$HOME/.local/bin:$PATH" meson --version
+          glslangValidator --version | head -2 || true
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           [ -d "$NDK" ] || { yes || true; } | "$SDKM" "ndk;$NDK_VERSION" >/dev/null
