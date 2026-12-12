@@ -155,6 +155,8 @@ jobs:
 
       - name: APK
         run: |
+          set -o pipefail
+          mkdir -p build
           scripts/build-apk.sh | tee build/apk.log
           # Every part must be bundled cleanly: build-apk.sh prints "build-apk.sh: no ..." if missing.
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
