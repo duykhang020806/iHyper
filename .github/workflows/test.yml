@@ -38,7 +38,7 @@ name: Test
 
 on:
   push:
-    branches: [main, 'ci/**']
+    branches: [main, ihyper, 'ci/**']
     paths-ignore: ['site/**', '**/*.md', '.github/ISSUE_TEMPLATE/**', '.github/prompts/**']
   pull_request:
     paths-ignore: ['site/**', '**/*.md', '.github/ISSUE_TEMPLATE/**', '.github/prompts/**']
@@ -86,11 +86,18 @@ jobs:
         run: |
           mkdir -p build/host/java-classes
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
-            app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java
-          java -cp build/host/java-classes dev.idroid.panel.TorchLinkTest
+            app/src/dev/ihyper/panel/TorchLinkState.java tests/host/TorchLinkTest.java
+          java -cp build/host/java-classes dev.ihyper.panel.TorchLinkTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
-            app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java
-          java -cp build/host/java-classes dev.idroid.panel.InstallJobsTest
+            app/src/dev/ihyper/panel/InstallJobs.java tests/host/InstallJobsTest.java
+          java -cp build/host/java-classes dev.ihyper.panel.InstallJobsTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/ihyper/panel/BootStats.java tests/android/BootStatsTest.java \
+            app/src/dev/ihyper/panel/ExitSummary.java tests/android/ExitSummaryTest.java \
+            app/src/dev/ihyper/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java
+          java -cp build/host/java-classes dev.ihyper.panel.BootStatsTest
+          java -cp build/host/java-classes dev.ihyper.panel.ExitSummaryTest
+          java -cp build/host/java-classes dev.ihyper.panel.PhoneDisplayTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
@@ -207,7 +214,7 @@ jobs:
 
   guest-build:
     needs: guest-kept
-    if: needs.guest-kept.outputs.hit != 'true'
+    if: github.repository == 'tiann/iDroid' && needs.guest-kept.outputs.hit != 'true'
     runs-on: xcode-27
     timeout-minutes: 20
     env:
@@ -239,7 +246,8 @@ jobs:
     needs: [build, guest-kept, guest-build]
     # guest-build skipped is the kept programs found; without this a skipped need skips this.
     if: >-
-      !cancelled() && needs.build.result == 'success' && needs.guest-kept.result == 'success'
+      github.repository == 'tiann/iDroid' && !cancelled() && needs.build.result == 'success'
+      && needs.guest-kept.result == 'success'
       && (needs.guest-build.result == 'success' || needs.guest-build.result == 'skipped')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90

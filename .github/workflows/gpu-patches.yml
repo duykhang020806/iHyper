@@ -11,7 +11,7 @@ name: GPU patches
 
 on:
   push:
-    branches: [main, 'ci/**']
+    branches: [main, ihyper, 'ci/**']
     paths:
       - 'gpu/patches/**'
       - 'gpu/sources.lock'

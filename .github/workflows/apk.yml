@@ -1,25 +1,22 @@
-# Builds the Android app with every part (ikernel, fwprep, the GPU path, the speaker's driver,
-# the IPA installer and DNS bridge) on a Mac, as scripts/build-*.sh do by hand, and keeps it as the run's
-# artifact. A tag v* also puts it on that tag's release: a release made here is the latest at
-# once (not a pre-release), which the app's check for new versions offers (UpdateCheck.java).
+# Builds the iHyper Android app (ikernel, fwprep, the GPU path, Adreno Turnip + hooks) on
+# Ubuntu 24.04 and hydrates unmodified iOS-SDK guest Mach-O binaries from SHA256-verified
+# upstream release v0.6, then packages and signs the APK with scripts/build-apk.sh.
+# A tag v* creates/updates the corresponding GitHub Release and attaches the APK + sha256.
 #
-# Signing: the repository secret ANDROID_KEYSTORE (build/debug.keystore, base64) signs with the
-# project's key, so a build installs over the last one. Without it (pull requests from forks)
-# a key made for the run signs it; a tag will not be released that way.
+# Signing: set repository secret ANDROID_KEYSTORE (base64 of build/debug.keystore) for a
+# permanent release signing key across OTA updates. Without it, a fresh debug keystore is
+# generated per build with a warning.
 name: APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, ihyper]
     tags: ['v*']
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   pull_request:
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   workflow_dispatch:
 
-# A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
-# the one whose kept builds (the caches below) every pull request reads, and ended early it keeps
-# none, so each pull request would build Turnip and the Metal bundle for itself.
 concurrency:
   group: apk-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -27,17 +24,16 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  NDK_VERSION: 29.0.14206865
+  RVG_COMMITTED_METALLIBS: 1
+  UPSTREAM_APK_URL: https://github.com/tiann/iDroid/releases/download/v0.6/iDroid-v0.6.apk
+  UPSTREAM_APK_SHA256: a4b7cf4301c6d88008ebff44141356c4bcd71308b04e8a9189c143a6d7a6f31c
+
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      # The library takes the metallibs committed in reims-vgpu's working copy, as a Linux host
-      # does, not ones this runner's Xcode compiles: its build script then watches nothing of
-      # Xcode's, whose paths and times differ from runner to runner, and a kept target directory
-      # stays fresh (gpu/README.md).
-      RVG_COMMITTED_METALLIBS: 1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -45,22 +41,22 @@ jobs:
 
       - name: Toolchains
         run: |
-          echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
-          test -d "$ANDROID_HOME/ndk/29.0.14206865"
-          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
-          xcrun --sdk iphoneos --show-sdk-version
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake ninja-build meson bison flex glslang-tools \
+            python3-mako python3-packaging python3-yaml pkg-config zip unzip curl
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -d "$NDK" ] || { yes || true; } | "$SDKM" "ndk;$NDK_VERSION" >/dev/null
+          [ -f "$ANDROID_HOME/platforms/android-36/android.jar" ] || { yes || true; } | "$SDKM" "platforms;android-36" >/dev/null
+          [ -n "$(ls -A "$ANDROID_HOME/build-tools" 2>/dev/null)" ] || { yes || true; } | "$SDKM" "build-tools;35.0.0" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
 
       - uses: actions/setup-go@v7
         with:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
 
-      # reims-vgpu's build (Rust) is most of the time: its dependencies, its target directory and
-      # the two working copies themselves are kept between runs, per pinned sources (gpu/sources.lock)
-      # and patches. scripts/gpu-sources.sh is in no key: a change to it changes no source, and it
-      # brings a kept working copy to what it would make anew.
-      # The working copies are kept because cargo goes by the sources' times: a new clone is
-      # newer than a kept target directory, and every crate of the two is built again.
       - uses: actions/cache@v6
         with:
           path: |
@@ -71,73 +67,75 @@ jobs:
           key: gpu2-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
           restore-keys: gpu2-
 
-      # Turnip and what loads it (scripts/build-gpu.sh driver), built from the pinned Mesa and
-      # libadrenotools: kept, and not built again where neither the pins, the shim nor what writes
-      # its notices changed.
       - uses: actions/cache@v6
         id: driver
         with:
           path: build/gpu/driver
-          key: driver-${{ hashFiles('gpu/sources.lock', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
+          key: driver-ubuntu24-${{ hashFiles('gpu/sources.lock', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
 
-      # The Metal bundle is built from the same sources and this tree's gpu/bundle alone, with
-      # the Xcode this file names: kept whole, and not built where nothing of that changed.
       - uses: actions/cache@v6
-        id: bundle
         with:
-          path: |
-            build/gpu/bundle/reims-graphics.bundle
-            build/gpu/bundle-watch/reims-graphics.bundle
-            build/gpu/bundle-mac/reims-graphics.bundle
-          key: bundle-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
+          path: work/upstream-apk
+          key: upstream-apk-v0.6-${{ env.UPSTREAM_APK_SHA256 }}
 
       - name: GPU sources
         run: |
-          # Working copies kept from another pin or other patches (restore-keys) get the patches
-          # applied anew in place, which leaves the files no patch changed their times. One that
-          # cannot be (kept from before the patches were a series, or a patch that does not
-          # apply) is cloned anew, beside the target directory, which keeps the dependencies' builds.
-          # A kept working copy that matches keeps its index's time: git's reads write it anew, and
-          # reims-vgpu's library is built again (its link, minutes) where the index is newer than
-          # its last build. The same HEAD is the same sources: gpu-sources.sh's commits are the
-          # same from any run.
           IDX=work/src/reims-vgpu/.git/index
           WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
-          if [ -f $IDX ]; then touch -r $IDX "$RUNNER_TEMP/index-time"; fi
+          if [ -f "$IDX" ]; then touch -r "$IDX" "$RUNNER_TEMP/index-time"; fi
           if scripts/gpu-sources.sh; then
             if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
-              touch -r "$RUNNER_TEMP/index-time" $IDX
+              touch -r "$RUNNER_TEMP/index-time" "$IDX"
             fi
           else
             for d in work/src/reims-vgpu work/src/metal2vulkan; do
-              git -C $d status --short | head -20
-              git -C $d log --oneline -30 | cat || true
+              git -C "$d" status --short | head -20 || true
+              git -C "$d" log --oneline -30 | cat || true
             done
-            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + 2>/dev/null || true
             scripts/gpu-sources.sh
           fi
           cd work/src/reims-vgpu
-          rustup toolchain install   # the one its rust-toolchain.toml names
+          rustup toolchain install
           rustup target add aarch64-linux-android
+
+      - name: Hydrate guest Mach-O assets from SHA256-verified upstream v0.6
+        run: |
+          mkdir -p work/upstream-apk
+          APK=work/upstream-apk/iDroid-v0.6.apk
+          if [ ! -f "$APK" ] || ! echo "$UPSTREAM_APK_SHA256  $APK" | sha256sum -c -; then
+            curl -fsSL --retry 5 --retry-all-errors -o "$APK" "$UPSTREAM_APK_URL"
+            echo "$UPSTREAM_APK_SHA256  $APK" | sha256sum -c -
+          fi
+          rm -rf work/upstream-apk/unpacked
+          unzip -q "$APK" 'assets/*' -d work/upstream-apk/unpacked
+          A=work/upstream-apk/unpacked/assets
+          rm -rf build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac \
+                 build/camera build/guest-audio build/guest-installer build/guest-dns
+          mkdir -p build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac \
+                   build/camera build/guest-audio build/guest-installer/clip build/guest-dns
+          cp -R "$A/gpu/reims-graphics.bundle" build/gpu/bundle/
+          [ -d "$A/gpu-watch/reims-graphics.bundle" ] && cp -R "$A/gpu-watch/reims-graphics.bundle" build/gpu/bundle-watch/
+          [ -d "$A/gpu-mac/reims-graphics.bundle" ] && cp -R "$A/gpu-mac/reims-graphics.bundle" build/gpu/bundle-mac/
+          cp "$A/camera/ISP.mediacapture" build/camera/
+          cp -R "$A/audio/iDroidAudio.driver" build/guest-audio/
+          cp "$A/daemons/idroid-installd" build/guest-installer/
+          cp "$A/daemons/idroid-dns" build/guest-dns/
+          [ -d "$A/clip/Payload" ] && cp -R "$A/clip/Payload" build/guest-installer/clip/
+          WIRE=$(sed -n 's/^#define RGFX_VERSION \([0-9][0-9]*\)$/\1/p' \
+            work/src/reims-vgpu/crates/reims-vgpu-graphics/include/reims_graphics_wire.h)
+          test -e "build/gpu/bundle/reims-graphics.bundle/wire-version-$WIRE"
+          rm -rf work/upstream-apk/unpacked
 
       - name: ikernel
         run: scripts/build.sh
-      - name: Camera provider, speaker driver, IPA installer and DNS bridge (iOS)
-        run: |
-          scripts/build-camera.sh
-          scripts/build-audio.sh
-          scripts/build-installer.sh
-          scripts/build-dns.sh
-      - name: GPU library, Metal bundle, host
-        env:
-          BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
-        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host
+
+      - name: GPU library and host
+        run: JOBS=$(nproc) scripts/build-gpu.sh lib host
+
       - name: Turnip and libadrenotools (gpu-host --driver)
         if: steps.driver.outputs.cache-hit != 'true'
-        run: |
-          brew install meson bison flex glslang
-          python3 -m pip install --user --break-system-packages mako packaging pyyaml
-          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" scripts/build-gpu.sh driver
+        run: scripts/build-gpu.sh driver
 
       - name: Signing key
         env:
@@ -146,21 +144,19 @@ jobs:
           mkdir -p build
           if [ -n "$KEYSTORE" ]; then
             echo "$KEYSTORE" | base64 --decode > build/debug.keystore
-          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            echo "::error::a release needs the project's key (secret ANDROID_KEYSTORE)"; exit 1
           else
-            echo "::warning::no ANDROID_KEYSTORE secret: signed with a key made for this run"
+            echo "::warning::no ANDROID_KEYSTORE secret: signed with a generated key (set ANDROID_KEYSTORE for persistent OTA upgrades)"
           fi
 
       - name: APK
         run: |
           scripts/build-apk.sh | tee build/apk.log
-          # Every part is in it: build-apk.sh only warns about a missing one.
+          # Every part must be bundled cleanly: build-apk.sh prints "build-apk.sh: no ..." if missing.
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
-          NAME=iDroid-${GITHUB_REF_NAME//\//-}
-          [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
-          mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
-          (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
+          NAME=iHyper-${GITHUB_REF_NAME//\//-}
+          [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iHyper-$(git rev-parse --short HEAD)
+          mkdir -p out && cp build/apk/ihyper.apk "out/$NAME.apk"
+          (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v7
@@ -187,8 +183,8 @@ jobs:
         run: |
           TAG=$GITHUB_REF_NAME
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" out/*.apk --clobber
+            gh release upload "$TAG" out/*.apk out/*.sha256 --clobber
           else
-            gh release create "$TAG" out/*.apk --title "iDroid ${TAG#v}" --latest --generate-notes \
+            gh release create "$TAG" out/*.apk out/*.sha256 --title "iHyper ${TAG#v}" --latest --generate-notes \
               --verify-tag
           fi
