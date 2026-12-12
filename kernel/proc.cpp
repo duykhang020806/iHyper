@@ -185,16 +185,6 @@ void apply_process_placement(const char* path) {
 
   const char* slash = strrchr(path, '/');
   const char* base = slash ? slash + 1 : path;
-  if (strcmp(base, "backboardd") == 0 || strcmp(base, "SpringBoard") == 0) {
-    setpriority(PRIO_PROCESS, 0, -6);
-    if (has_p_cores) sched_setaffinity(0, sizeof p_mask, &p_mask);
-    return;
-  }
-  if (strstr(path, ".app/") != nullptr && strstr(path, ".appex/") == nullptr) {
-    setpriority(PRIO_PROCESS, 0, -3);
-    if (has_p_cores) sched_setaffinity(0, sizeof p_mask, &p_mask);
-    return;
-  }
   static constexpr const char* kBackground[] = {
       "photoanalysisd", "mediaanalysisd", "mds_stores", "suggestd",
       "duetexpertd",    "knowledge-agent", "mobileassetd", "chronod",
@@ -210,7 +200,20 @@ void apply_process_placement(const char* path) {
       }
     }
   }
-  if (bg) setpriority(PRIO_PROCESS, 0, 4);
+  if (bg) {
+    setpriority(PRIO_PROCESS, 0, 4);
+    return;
+  }
+  if (strcmp(base, "backboardd") == 0 || strcmp(base, "SpringBoard") == 0) {
+    setpriority(PRIO_PROCESS, 0, -6);
+    if (has_p_cores) sched_setaffinity(0, sizeof p_mask, &p_mask);
+    return;
+  }
+  if (strstr(path, ".app/") != nullptr) {
+    setpriority(PRIO_PROCESS, 0, -3);
+    if (has_p_cores) sched_setaffinity(0, sizeof p_mask, &p_mask);
+    return;
+  }
 }
 #endif
 

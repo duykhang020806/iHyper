@@ -65,6 +65,22 @@ All overrides were tested temporarily via `files/ikernel.args` / `files/gpu-host
 - **Visual / Functional Check:** Control Center Liquid Glass + Today View News headlines + Home Screen all crisp; side-by-side coexistence with `dev.idroid.panel` confirmed (`39G` free).
 - **Verdict:** **KEEP** (`v0.6.0.2` integrates `--guest-env-for WidgetRenderer*:RB_DISABLE_GPU=1` in `Gpu.java` and exact 5-thread Vulkan/present ADPF priority in `frame_hint.hpp`).
 
+### Run 2 — `T-020`: Thread `comm` Split + Tiered ADPF + `gpu-host`/`ikernel` P-Core Placement (Safe Non-Edge Suite)
+- **Date / Agent / Commit:** 2026-12-13 | Google Antigravity | `d412c00` (followed by `WidgetRenderer*` `nice +4` order fix)
+- **Key Findings & Changes:**
+  - Verified Vulkan driver options on Adreno 825 (`20485178`): `libvulkan_freedreno.so` (Turnip) compiled pipelines ~16x slower (`2634 ms` / `618.9 ms` first-use waits vs `165.4 ms` / `12.1 ms` on Qualcomm `system` driver), so kept Qualcomm `system` Vulkan driver.
+  - Observed live `/proc/<pid>/task/*/comm` truncation on Linux/Android (`15` bytes): `reims-vgpu.graphics-ring0-*`, `reims-vgpu.graphics-queue-*`, `reims-vgpu.graphics-control`, and `reims-vgpu.graphics-compile-*` all collapsed to `reims-vgpu.grap`, leaving ring0/queue decoders, IPC threads (`gpuh-ipc`), `ImageReader`, `VsyncReceiver`, `backboardd`, and `SpringBoard` at `nice 0` (frequently scheduled on slow `policy0` CPUs `0..1`), while `m2v-blocks` stole a slot in HyperOS's 5-thread ADPF session.
+  - Applied `reims-vgpu` patch `0021` (`#[cfg(target_os = "android")]`: `cmp-`, `rng`, `ctrl`, `rfsh`, `q-`), updated `frame_hint.hpp` (`critical_tier` priority + excluding `cmp-` / `m2v-blocks`), extended `gpu-host.cpp` (`GpuPerf` `-8` + P-cores `2..7` on frame/IPC/decoder/display threads + 2s refresh), and added `apply_process_placement()` in `kernel/proc.cpp` (`backboardd`/`SpringBoard` `-6` + P-cores, `.app/` `-3` + P-cores, `WidgetRenderer*`/`.appex/`/indexers `+4`).
+- **Safe Non-Edge Metrics (`d412c00`, `200 <= y <= 2620` strictly inside `dev.ihyper.panel`, `skin = 37.7°C`, `6` ARM64 host tests `RC=0`):**
+  - Live placement verified via `ps`: all active frame/decoder/IPC threads (`m2v-submit`, `m2v-complete`, `reims-vgpu.wind`, `ctrl`, `rfsh`, `rng0..1`, `q-0x*`, `rt-h`, `gpuh-svc`, `gpuh-ipc*`, `gpuh-disp`, `ImageReader-117`, `VsyncReceiver`) running at `NI = -8` on `CPUs 2..7`; compile workers (`reims-vgpu.cmp-`) isolated at `NI = 0`; `SpringBoard` & `backboardd` at `NI = -6`; `chronod` & `photoanalysisd` at `NI = +4`.
+  - Single-gesture `SurfaceFlinger --latency` (active frames `<= 65 ms` without `100 ms` 10 Hz Clock idle ticks):
+    - Home Page 1 → Page 2 flick (`p1->p2[2]`): **`83.2 FPS`**, med **`8.33 ms`**, p95 **`16.65 ms`**, max `33.30 ms`, `>16.8ms=2/45` (`gpu-host frame hint`: `9.2–11.5 ms` median during active swipes).
+    - Spotlight pull-down (`spotlight[0]`): **`83.7 FPS`**, med **`8.33 ms`**, p95 `33.30 ms`, `>16.8ms=2/23`.
+    - Settings open (`open_settings`): **`52.0 FPS`**, med **`12.49 ms`**, p95 **`49.95 ms`** (vs `v0.6` baseline `18.2 FPS`, med `54.12 ms`, p95 `183.16 ms`).
+    - Settings scroll back (`scroll_settings_back`): **`86.9 FPS`**, med **`8.33 ms`**, p95 **`24.98 ms`**, max `33.30 ms`, `>16.8ms=3/34`.
+  - **Device safety note:** Never inject `adb input swipe` at `y < 160` or `y > 2690` (`mAppBounds=Rect(0, 152 - 1280, 2707)`), as HyperOS steals edge swipes for its own Control Center/Home gesture bar; use `KEYCODE_BACK` inside `dev.ihyper.panel` for iOS Home.
+- **Verdict:** **KEEP**
+
 ---
 
 ## 3. Comparison Template (Copy for Each Optimization Task)

@@ -1,6 +1,6 @@
 # HANDOFF.md — Agent-to-Agent Session Handoff
 
-**Last Updated:** 2026-12-12 23:15 (+07:00)
+**Last Updated:** 2026-12-13 00:25 (+07:00)
 **Updated By:** Google Antigravity
 **Active Branch:** `ihyper` (tracking `origin/ihyper` at `https://github.com/duykhang020806/iHyper.git`)
 **Base Upstream Commit:** `bb5e85dde574eee6d9bfb25d044f6c4ae754efa7` (`v0.6`)
@@ -8,6 +8,11 @@
 ---
 
 ## 1. Current State Summary
+- **CPU Scheduling, ADPF & Thread-Prefix Optimization (`T-020` DONE):**
+  - Persistent keystore `build/debug.keystore` (`ab9825e4`, GitHub Secret `ANDROID_KEYSTORE`) lets CI APKs upgrade `dev.ihyper.panel` directly via `adb install -r` without GitHub release tags or firmware data loss.
+  - Added `reims-vgpu` patch `0021` (`#[cfg(target_os = "android")]`: `cmp-`, `rng`, `ctrl`, `rfsh`, `q-`) to break Linux 15-byte `comm` collisions (`reims-vgpu.grap`).
+  - Updated `gpu/host/frame_hint.hpp` (`critical_tier`, keeping `m2v-blocks` and `cmp-` out of HyperOS's 5-thread ADPF cap), `gpu/host/gpu-host.cpp` + `display_out.hpp` (`-8` + P-cores `CPUs 2..7` on all render/decoder/display/IPC threads + 2s refresh), and `kernel/proc.cpp` (`backboardd`/`SpringBoard` `-6` + P-cores, `.app/` `-3` + P-cores, `WidgetRenderer*`/`.appex/`/indexers `+4`).
+  - Verified on `20485178`: `6` ARM64 host tests `RC=0`, `Home` `83.2 FPS` (`med 8.33 ms`, `p95 16.65 ms`), `Spotlight` `83.7 FPS` (`med 8.33 ms`), `Settings open` `52.0 FPS` (`med 12.49 ms`), `Settings scroll` `86.9 FPS` (`med 8.33 ms`), `frame hint` `9.2–11.5 ms` during active drags.
 - **Branch-only CI testing (`gh` CLI workflow ready, no release tag spam):**
   - `T-018` (`DONE`): Ported safe networking & display stability improvements from `castorifet/SukiDroid` (`COPY_INTERFACE` 24-byte `IFXNAMSIZ` packed struct, IPv4+IPv6 UDP:443 `ENETUNREACH` across all guest processes, `CFNetworkHTTP3Override=2` via `fwprep ensureGlobals`, and `iokit::panel_artwork()` for `--panel` status bar compatibility). Deliberately skipped `0xkabeno2/iDroid-Lite` transparency/motion cuts (`DEC-005`) and `crisazas/DarwinKMS` commits already merged into `v0.6` (`1e112cf`, `543a957`, `7b7fea0`, `abdb4e0`, `0aeb77c`, `aa5dbbc`).
   - `T-019` (`DONE`): Tested enabling Dynamic Island (`artwork-device-subtype=2556`, `--panel 1179x2556`, `YlEtTtHlNesRBMal1CqRaA=1`, `ProductType=iPhone15,2` in `MobileGestalt.plist`) on `dev.ihyper.panel`. Status bar shifted to Island margins cleanly, while Lock Screen Timer Live Activities remained Lock-Screen-only (`SBSystemAperture` did not spawn on `iPhone14,7` `D27AP` firmware). Restored `dev.ihyper.panel` cleanly back to working stock `iPhone14,7` configuration.
