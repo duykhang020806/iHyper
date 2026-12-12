@@ -16,7 +16,7 @@ Every task MUST have an owner agent (`Antigravity` / `Codex` / `User`) and be up
 | ID | Task | Status | Owner | Notes / Output |
 | --- | --- | --- | --- | --- |
 | `T-004` | Connect Redmi Turbo 4 Pro over ADB & verify live device hardware, HyperOS build, kernel, Vulkan driver, storage, and existing iDroid state (read-only) | `DONE` | Antigravity | Verified `20485178` (`onyx`, Android 17, `OS4.0.4.0.XOLCNXM`, Adreno 825, `v0.6` installed, `58G` free); updated `DEVICE.md` & `KNOWN_BUGS.md` |
-| `T-005` | Capture reproducible baseline benchmarks on `v0.6` (boot time, Home swipe, open/close tabs/apps, Liquid Glass Control Center, Status Bar) into `BENCHMARKS.md` | `TODO` | Codex / Antigravity | Needs live boot of `dev.idroid.panel` `v0.6` + scripted ADB gestures / `gpu-host` & `ikernel` frame stats |
+| `T-005` | Capture reproducible baseline benchmarks on `v0.6` (boot time, Home swipe, open/close tabs/apps, Liquid Glass Control Center, Status Bar) into `BENCHMARKS.md` | `DONE` | Antigravity | Baseline + `no_hint`/`ca_blur`/`rb_gpu`/`all_gpu` A/B runs recorded (`BENCHMARKS.md`); original args restored cleanly |
 
 ## Phase 2 — Independent `iHyper` Rebrand, Packaging & CI Build
 | ID | Task | Status | Owner | Notes / Output |

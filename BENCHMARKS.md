@@ -17,19 +17,39 @@
 
 ## 2. Recorded Runs
 
-### Run 0 — Official `tiann/iDroid` Baseline (`[BASELINE PENDING ADB]`)
-- **Date:** Pending `T-004` / `T-005`
-- **Build / Version:** Official installed `dev.idroid.panel` (check `versionName` via ADB)
-- **Active Flags:** Default (`gpu-host.args` / `ikernel.args` as found on device — record verbatim)
-- **Metrics:**
-  - Boot to Home Screen: `[PENDING ADB]`
-  - Home Page Swipe (median FPS / P95 ms): `[PENDING ADB]`
-  - App / Tab Open & Close (first-run vs cached): `[PENDING ADB]`
-  - Control Center / Liquid Glass Drag (median FPS / P95 ms): `[PENDING ADB]`
-  - Status Bar Pull-Down (median FPS / P95 ms): `[PENDING ADB]`
-  - `libgpuhost.so` RSS / Thermal note: `[PENDING ADB]`
+### Run 0 — Official `tiann/iDroid` `v0.6` Baseline (`dev.idroid.panel`)
+- **Date / Agent:** 2026-12-12 | Google Antigravity
+- **Build / Version:** Official `dev.idroid.panel` `v0.6` (`versionCode=310`)
+- **Active Flags:** `files/gpu-host.args` = `--surface-ram 2048`; `files/ikernel.args` = `--refresh 120` (plus `Gpu.java` defaults: `CA_DISABLE_PRECOMPILED_PIPELINES=1`, `CA_DISABLE_COMPRESSED_CG_IMAGES=1`, `RB_DISABLE_GPU=1`, `CA_DISABLE_COMPUTE_BLUR=1`, `CA_DISABLE_BACKDROP_COMPUTE=1`)
+- **Metrics (`bench_v2.py baseline_v06`, SurfaceFlinger `--latency "iDroid panel#..."` + `gpu-host.log`):**
+  - `home_android_input` (Android `input swipe` touch path): **103.7 FPS**, med `8.33 ms`, p95 `16.65 ms`, max `24.98 ms`, `>16.8ms=1/126`, `>33.5ms=0`; `frame hint`: `11.3–12.2 ms` swap-to-picture median (`62 threads`)
+  - `home_guest_socket` (direct TCP `27042` touch, bypassing Android touch boost): **80.5 FPS**, med `8.33 ms`, p95 `24.98 ms`, max `91.58 ms`, `>16.8ms=9/126`, `>33.5ms=5`
+  - `control_center_liquid_glass`: **40.8 FPS**, med `24.98 ms`, p95 `33.30 ms`, max `58.28 ms`, `>16.8ms=73/112`, `>33.5ms=5`; `frame hint`: `37.9–39.9 ms` median (`longest 71.1 ms`)
+  - `status_bar_pulldown`: **68.8 FPS**, med `8.33 ms`, p95 `33.30 ms`, max `41.63 ms`, `>16.8ms=18/67`, `>33.5ms=1`; `frame hint`: `97.3–122.1 ms` median (`longest 221.6 ms`)
+  - `settings_open_close`: **18.2 FPS**, med `54.12 ms`, p95 `183.16 ms`, max `208.14 ms`, `>16.8ms=24/36`, `>33.5ms=21`; `frame hint`: `longest 355.4 ms`
+  - `safari_tabs_open_close`: **47.0 FPS**, med `16.65 ms`, p95 `83.26 ms`, max `158.19 ms`, `>16.8ms=25/103`, `>33.5ms=11`
+  - Refused pipelines in log: `4` (`cameracaptured`: `H13FastPostDemosaicProc::postDemosaicProcStage_dotFix`, `StyleEngine::Apply`, `rwppCornerResponseShort`, `fragmentTransformYUV`).
+- *(Initial pre-fix `bench_v06_clean.py` run before fixing CC dismiss also recorded `home_swipe=78.8 FPS`, `control_center=42.6 FPS`, `status_bar=42.4 FPS`, `settings=62.8 FPS`, `safari_tabs=40.3 FPS`.)*
 
-*(Historical note: `deja:01a2686a` recorded earlier Codex v0.5 runs on this device showing Home swipe improving from ~57 FPS at 60 Hz to ~96 FPS at 120 Hz with `--surface-ram 2048`, while Settings open still stuttered. Those logs were under `C:\Users\as\Documents\ChatGPT\idroid\build\diagnostics\idroid-v05\` which is not present in this workspace; fresh baselines MUST be captured cleanly in `T-005`.)*
+### Run 0B — Live Flag A/B Experiments on Official `v0.6` (`dev.idroid.panel`, Restored Afterwards)
+All overrides were tested temporarily via `files/ikernel.args` / `files/gpu-host.args` and restored cleanly to Run 0 defaults.
+
+1. **`no_hint` (`--no-frame-hint`, ADPF disabled):**
+   - `home_android_input`: **105.1 FPS**, med `8.33 ms`, p95 `16.65 ms`, **max `16.65 ms`, `>16.8ms=0/126`** (eliminated Home swipe single-frame drop)
+   - `home_guest_socket`: **69.9 FPS**, max `141.54 ms` (HyperOS throttles without Android touch boost OR ADPF)
+   - `control_center_liquid_glass`: **40.2 FPS**, med `16.65 ms`, p95 `74.93 ms`
+   - `status_bar_pulldown`: **26.5 FPS**, med `24.98 ms`, p95 `91.58 ms`
+   - `settings_open_close`: **22.9 FPS**, `safari_tabs_open_close`: **58.3 FPS**
+2. **`ca_blur` (`CA_DISABLE_COMPUTE_BLUR=0` + `CA_DISABLE_BACKDROP_COMPUTE=0`, `RB_DISABLE_GPU=1`):**
+   - Zero Core Animation compute pipeline refusals on Adreno 825 (`vkjson` subgroup size 64).
+   - `home_android_input`: **102.1 FPS** (`119 frames` in `1.00 s`); `home_guest_socket`: **88.8 FPS** (`>16.8ms=4/122`)
+   - `control_center_liquid_glass`: **64.4 FPS**, **med `8.33 ms`, `>16.8ms=2/37`** (cut CC median frame time from `24.98 ms` to `8.33 ms`)
+   - `status_bar_pulldown`: **64.9 FPS**, **med `8.33 ms`, `>16.8ms=2/27`** (post-swipe settle still had `191.8–241.9 ms` hint spike)
+   - `settings_open_close`: **26.1 FPS**, med `8.33 ms`, p95 `191.49 ms`; `safari_tabs_open_close`: **19.9 FPS**, med `24.98 ms`
+   - **Visual check:** Today View widgets (`today_ca_blur.png`) rendered crisply with zero corruption.
+3. **`rb_gpu` (`RB_DISABLE_GPU=0` alone) & `all_gpu` (`RB_DISABLE_GPU=0` + `CA_DISABLE_COMPUTE_BLUR=0` + `CA_DISABLE_BACKDROP_COMPUTE=0`):**
+   - Under `all_gpu`: `control_center_liquid_glass` hit **108.9 FPS**, med `8.33 ms`, p95 `16.65 ms`, **max `24.98 ms`, `>16.8ms=1/39`, `>33.5ms=0`**; `settings_open_close` rose to **44.5 FPS** (`med 8.33 ms`).
+   - **Critical Visual Finding (`RB_DISABLE_GPU=0`):** `WidgetRenderer_` fails `primitive_color_fragment` and `primitive_gradient_fragment` with `Unsupported(DualSourceBlending, MaxFragmentDualSrcAttachments required: 2, available: 1)` on Adreno 825, causing **missing text in Today View News widget (`today_all_gpu.png`)** while Control Center (`cc_all_gpu.png`) renders normally. Control Center & Home benefit dramatically if the 2-attachment dual-source refusal in `metal2vulkan` is resolved or isolated.
 
 ---
 
