@@ -313,8 +313,8 @@ class FrameHint {
     since_ = now;
   }
 
-  bool production_ = false;
   void (*say_)(const char* fmt, ...);
+  bool production_ = false;
   std::mutex lock_;  // all below
   Seams seams_;
   bool loaded_ = false, refused_ = false;
