@@ -1,8 +1,8 @@
-From bab6bab9ca594d4b412665462295987e9c5e957d Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: DuyKhang <contact@mahira.top>
 Date: Sat, 12 Dec 2026 21:08:04 +0700
-Subject: [PATCH 38/39] Memoryless: mark non-sampled targets
- TRANSIENT_ATTACHMENT with LAZILY_ALLOCATED and STORE_OP_DONT_CARE
+Subject: [PATCH] Memoryless: mark non-sampled targets TRANSIENT_ATTACHMENT
+ with LAZILY_ALLOCATED and STORE_OP_DONT_CARE
 
 Signed-off-by: DuyKhang <contact@mahira.top>
 ---
@@ -12,7 +12,7 @@ Signed-off-by: DuyKhang <contact@mahira.top>
  3 files changed, 75 insertions(+), 10 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 283413e..16448e9 100644
+index 283413eea289e8967ae24e2a23bdd94c8109bde6..16448e9e5f218a4160d8af8712b7b7c7f3a6a25e 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -265,6 +265,9 @@ pub(crate) struct Core {
@@ -48,7 +48,7 @@ index 283413e..16448e9 100644
              fill_skips,
              adreno_two_subpasses: fill_skips,
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index bad60d2..754d28e 100644
+index bad60d2729b171c5399e99f4d9e5ec8c77be5770..754d28ede021cdb0172b4a8a050ca4309945bf64 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -1656,11 +1656,19 @@ fn target(
@@ -74,7 +74,7 @@ index bad60d2..754d28e 100644
      // function may read such a colour (`[[color(n)]]`) before any draw of the pass writes it, and
      // an Apple GPU answers zeros there, which a program like Core Animation's compositor relies
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 012f66f..979459e 100644
+index 012f66fa7447d233dd64c376317be9bf3a60f136..979459e79537fce23df3205e45ed17807bd1289e 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -3849,9 +3849,24 @@ fn planned(
@@ -182,6 +182,3 @@ index 012f66f..979459e 100644
      /// The image's bytes of `region` of `level` and `slice`, as [`Texture::get_bytes`] reads them
      /// from a texture without named bytes, once a commit whose encoder declares the texture has
      /// taken the named ranges of the buffer it lies over (`crate::capture`) and the uploads not yet
--- 
-2.55.0.windows.2
-

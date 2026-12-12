@@ -103,6 +103,8 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if (!strcmp(argv[i], "--guest-env") && i + 1 < argc && proc::g_nguest_env < 16)
       proc::g_guest_env[proc::g_nguest_env++] = argv[++i];
+    else if (!strcmp(argv[i], "--guest-env-for") && i + 1 < argc && proc::g_nguest_env_for < 16)
+      proc::g_guest_env_for[proc::g_nguest_env_for++] = argv[++i];
     else if (!strcmp(argv[i], "--probe-after") && i + 1 < argc) g_probe_after = static_cast<uint32_t>(atoi(argv[++i]));
     else if (!strcmp(argv[i], "--poke") && i + 1 < argc) {
       char* end;

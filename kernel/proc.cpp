@@ -43,6 +43,8 @@ extern char g_exe_path[1024];
 namespace idroid::proc {
 const char* g_guest_env[16];
 int g_nguest_env = 0;
+const char* g_guest_env_for[16];
+int g_nguest_env_for = 0;
 const char* g_panel_env = nullptr;
 namespace {
 
@@ -182,23 +184,41 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 17): the --guest-env
-// ones, or none of them when --only names other programs (some daemons do not survive a
-// changed environment), and the panel's, which every program gets. Returns how many.
+// Matches a program filter against a guest executable's basename (`WidgetRenderer_` or `Foo*`).
+bool prog_matches(const char* prog, size_t plen, const char* base) {
+  if (plen > 0 && prog[plen - 1] == '*') return strncmp(base, prog, plen - 1) == 0;
+  return strlen(base) == plen && strncmp(base, prog, plen) == 0;
+}
+
+// The strings added to a program's environment, into `out` (room for 33): the --guest-env
+// ones, per-program --guest-env-for overrides, or none when --only names other programs, and
+// the panel's, which every program gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
   int n = 0;
-  if (only_matches(gpath))
-    for (int i = 0; i < g_nguest_env; ++i) {
-      // A later --guest-env of the same name replaces this one (ikernel.args, which follows
-      // the app's options, overrides them): a guest's getenv finds the first of a name.
-      const char* eq = strchr(g_guest_env[i], '=');
-      size_t len = eq ? static_cast<size_t>(eq - g_guest_env[i]) + 1 : strlen(g_guest_env[i]) + 1;
-      bool replaced = false;
-      for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
-        replaced = strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
-      if (!replaced) out[n++] = g_guest_env[i];
+  auto put = [&](const char* kv) {
+    const char* eq = strchr(kv, '=');
+    const size_t klen = eq ? static_cast<size_t>(eq - kv) + 1 : strlen(kv) + 1;
+    for (int j = 0; j < n; ++j) {
+      if (strncmp(out[j], kv, klen) == 0) {
+        out[j] = kv;
+        return;
+      }
     }
-  if (g_panel_env) out[n++] = g_panel_env;
+    if (n < 32) out[n++] = kv;
+  };
+  if (only_matches(gpath)) {
+    for (int i = 0; i < g_nguest_env; ++i) put(g_guest_env[i]);
+    const char* base = strrchr(gpath, '/');
+    base = base ? base + 1 : gpath;
+    for (int i = 0; i < g_nguest_env_for; ++i) {
+      const char* colon = strchr(g_guest_env_for[i], ':');
+      if (!colon) continue;
+      const char* kv = colon + 1;
+      if (prog_matches(g_guest_env_for[i], static_cast<size_t>(colon - g_guest_env_for[i]), base))
+        put(kv);
+    }
+  }
+  if (g_panel_env) put(g_panel_env);
   return n;
 }
 
@@ -687,7 +707,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   char** argv = copy_strings(a[3]);
-  const char* added[17];
+  const char* added[33];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
@@ -964,7 +984,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
   char** argv = copy_strings(a[1]);
-  const char* added[17];
+  const char* added[33];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).

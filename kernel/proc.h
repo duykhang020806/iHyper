@@ -83,6 +83,10 @@ bool assumed_identity();
 // (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log shows).
 extern const char* g_guest_env[16];
 extern int g_nguest_env;
+// --guest-env-for PROG:KEY=VALUE: per-program override added after --guest-env for executables
+// whose basename matches PROG (exact or prefix match if PROG ends with '*').
+extern const char* g_guest_env_for[16];
+extern int g_nguest_env_for;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
 extern const char* g_panel_env;

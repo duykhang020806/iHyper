@@ -146,7 +146,11 @@ static void set_rate(ASurfaceTransaction* t) {
   }
   if (!g_layer || g_rate == g_rate_set) return;
   if (set_strategy) {
-    set_strategy(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
+    // At >=90 Hz (e.g. 120 Hz on HyperOS), FIXED_SOURCE prevents SurfaceFlinger frameRateCategoryRate
+    // heuristics from dropping the panel to 60/90 Hz between Android touch events.
+    int8_t compat = g_rate >= 90.0f ? 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */
+                                    : 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */;
+    set_strategy(t, g_layer->control, g_rate, compat,
                  1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
     g_rate_set = g_rate;
   } else if (set_compat) {

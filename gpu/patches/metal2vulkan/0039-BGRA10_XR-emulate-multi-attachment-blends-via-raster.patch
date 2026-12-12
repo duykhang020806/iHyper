@@ -1,7 +1,7 @@
-From 4877173004bff74f769cab21bc916d17bc28bfb8 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: DuyKhang <contact@mahira.top>
 Date: Sat, 12 Dec 2026 21:08:04 +0700
-Subject: [PATCH 39/39] BGRA10_XR: emulate multi-attachment blends via
+Subject: [PATCH] BGRA10_XR: emulate multi-attachment blends via
  rasterization-order shader reads
 
 Signed-off-by: DuyKhang <contact@mahira.top>
@@ -13,7 +13,7 @@ Signed-off-by: DuyKhang <contact@mahira.top>
  4 files changed, 140 insertions(+), 6 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index b6ed3e4..afc3511 100644
+index b6ed3e4ef276bb09a6a985dcc2e00f5c72fb8bef..afc3511b3bc10ff62de0face8b49235b9a819011 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 @@ -45,8 +45,8 @@ use crate::metal::format::{extended_unorm_field, ExtendedRange};
@@ -144,7 +144,7 @@ index b6ed3e4..afc3511 100644
 +    })
 +}
 diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
-index b05ec2b..175abbd 100644
+index b05ec2bd41adbe9062f844bcf31192177bd63a73..175abbd4eab7951b47ff33344b4d55aa005f2596 100644
 --- a/crates/metal2vulkan/src/pipeline/color_writes.rs
 +++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
 @@ -705,6 +705,9 @@ pub(crate) fn rotated_factors(
@@ -158,7 +158,7 @@ index b05ec2b..175abbd 100644
                      crate::pipeline::extended_blend::bgr10_uses_first_alpha(i as u32, colors, p);
                  let blend =
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index 3b13c0a..5516670 100644
+index 3b13c0a4ddb0fc9e03ad18aeef47e8cd69a5fb8f..55166701d8e37c3a9852291576811360ded9614d 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
 @@ -392,6 +392,61 @@ pub(crate) fn shader_blend_supported(pf: PixelFormat, b: &ExtendedUnormBlend) ->
@@ -224,7 +224,7 @@ index 3b13c0a..5516670 100644
  /// second plane).
  pub(crate) fn shader_blend_needs_dst_alpha(b: &ExtendedUnormBlend) -> bool {
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index 5df1940..f6e050b 100644
+index 5df1940ceb3acff4770e5b7db92f45591c67d905..f6e050b50643eba61342dcdbef23544f47f0acc3 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
 @@ -420,10 +420,14 @@ pub fn graphics_state(
@@ -244,6 +244,3 @@ index 5df1940..f6e050b 100644
                                      &crate::device::requirements::VkFeature::RasterizationOrderColorAttachmentAccess,
                                  ) {
                                      return false;
--- 
-2.55.0.windows.2
-

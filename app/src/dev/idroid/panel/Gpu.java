@@ -121,7 +121,13 @@ final class Gpu {
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
-                if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+                if (!flags.contains("--surface-ram") && Setup.totalMemory(c) >= 9_500_000_000L)
+                    Collections.addAll(cmd, "--surface-ram", "2048");
+                if (flags.isEmpty()) {
+                    if (!highPerfAdreno(c, turnip, small)) cmd.add("-v");
+                } else {
+                    cmd.addAll(flags);
+                }
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
@@ -143,7 +149,7 @@ final class Gpu {
                     Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
                             + (small ? ", for the apps alone" : "") + ")");
                     remember(c, home, turnip);
-                    List<String> o = options(c, home);
+                    List<String> o = options(c, home, turnip, small);
                     if (small) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
@@ -350,8 +356,23 @@ final class Gpu {
                 ? c.getString(R.string.gpu_detail_missing) : detail.toString());
     }
 
+    /**
+     * Qualcomm Snapdragon / Adreno 825+ profile: system Vulkan driver (not Turnip), full floor,
+     * >=8 GiB RAM, and modern Qualcomm SoC where compute blur, backdrop compute, and RenderBox GPU
+     * run fast with Metal-to-Vulkan BGRA10_XR ordered shader blending.
+     */
+    private static boolean highPerfAdreno(Context c, boolean turnip, boolean small) {
+        if (turnip || small || Setup.totalMemory(c) < 7_500_000_000L) return false;
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            String soc = android.os.Build.SOC_MODEL;
+            if (soc != null && (soc.startsWith("SM8") || soc.startsWith("QCS8"))) return true;
+        }
+        String hw = android.os.Build.HARDWARE;
+        return hw != null && hw.toLowerCase(java.util.Locale.US).contains("qcom");
+    }
+
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, File home) {
+    private static List<String> options(Context c, File home, boolean turnip, boolean small) {
         List<String> o = new ArrayList<>();
         Collections.addAll(o, "--gpu", SOCKET);
         // cameracaptured is off the GPU only with no ISP provider: with one, its Metal
@@ -366,9 +387,15 @@ final class Gpu {
             Collections.addAll(o, "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                     "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
         }
-        Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=1",
-                "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
-                "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
+        if (highPerfAdreno(c, turnip, small)) {
+            Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=0",
+                    "--guest-env", "CA_DISABLE_COMPUTE_BLUR=0",
+                    "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=0");
+        } else {
+            Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=1",
+                    "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
+                    "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
+        }
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
         // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.

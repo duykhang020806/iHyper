@@ -74,7 +74,7 @@ class FrameHint {
   };
 
   // `say` writes a line of the host's log.
-  explicit FrameHint(void (*say)(const char* fmt, ...)) : say_(say) { defaults(); }
+  explicit FrameHint(void (*say)(const char* fmt, ...)) : say_(say), production_(true) { defaults(); }
 
   // A test's: the service and the process as `seams` gives them, with `manager` its own.
   FrameHint(void (*say)(const char* fmt, ...), const Seams& seams, void* manager)
@@ -93,12 +93,16 @@ class FrameHint {
     const int64_t now = seams_.now();
     if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) update_threads(now);
     if (!session_) return;
-    const int64_t effective_target = (period_ns * 3) / 4;
+    // In production, `actual_ns` measures the full guest-swap-to-Vulkan-copy roundtrip:
+    // use 80% of `period_ns` (~6.67 ms at 120 Hz) rather than 75% (6.25 ms), and clamp
+    // transient shader-compile outliers before feeding ADPF so PowerHAL does not oscillate.
+    const int64_t effective_target = production_ ? (period_ns * 4) / 5 : (period_ns * 3) / 4;
     if (effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
       target_ns_ = effective_target;
     int64_t reported_ns = actual_ns;
     if (last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs)
       reported_ns = std::max(actual_ns, effective_target * 2);
+    if (production_) reported_ns = std::min(reported_ns, period_ns * 3);
     last_report_at_ = now;
     seams_.report(session_, reported_ns);
     note(now, actual_ns);
@@ -126,17 +130,30 @@ class FrameHint {
 
   static int32_t self_tid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
 
-  // Whether `tid` is one of the library's threads, which wait on the host's calls: its compile
-  // pool's and queues' (`reims-vgpu.*`, cut to the 15 bytes a thread's name keeps).
-  static bool library_thread(int32_t tid) {
+  // Read `/proc/self/task/<tid>/comm` (up to 15 chars on Linux).
+  static bool read_comm(int32_t tid, char (&comm)[16]) {
     char path[48];
     snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
-    char comm[16] = {};
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     const ssize_t n = read(fd, comm, sizeof comm - 1);
     close(fd);
-    return n > 0 && strncmp(comm, "reims-vgpu", 10) == 0;
+    if (n <= 0) return false;
+    comm[n] = 0;
+    return true;
+  }
+
+  // Whether `tid` is one of the library's threads (`reims-vgpu.*`).
+  static bool library_thread(int32_t tid) {
+    char comm[16] = {};
+    return read_comm(tid, comm) && strncmp(comm, "reims-vgpu", 10) == 0;
+  }
+
+  // In production ADPF, skip heavy background shader-compile/pool threads (`reims-vgpu.grap`)
+  // while keeping the library's display present thread (`reims-vgpu.disp`).
+  static bool worker_thread(int32_t tid) {
+    char comm[16] = {};
+    return read_comm(tid, comm) && strncmp(comm, "reims-vgpu.grap", 15) == 0;
   }
 
   // Whether the hint service's functions and manager are here: looked up once.
@@ -233,6 +250,33 @@ class FrameHint {
       session_ = nullptr;
     }
 
+    if (production_) {
+      // Exclude async shader-compile/pool threads (`reims-vgpu.grap`) from the 120 Hz deadline
+      // session and cap critical threads so HyperOS PowerHAL does not thrash across 60-90 tids.
+      std::vector<int32_t> focused;
+      for (int32_t tid : preferred()) {
+        if (!worker_thread(tid)) focused.push_back(tid);
+      }
+      if (!focused.empty()) {
+        constexpr size_t kProductionMaxThreads = 12;
+        if (focused.size() > kProductionMaxThreads) focused.resize(kProductionMaxThreads);
+        const size_t cap = platform_limit();
+        size_t n = cap && cap < focused.size() ? cap : focused.size();
+        if (session_ && focused.size() == tids_.size() &&
+            std::is_permutation(focused.begin(), focused.end(), tids_.begin())) {
+          return;
+        }
+        while (n >= 1) {
+          if (try_threads(focused, n)) return;
+          if (n == 1) break;
+          n = (n + 1) / 2;
+        }
+        if (!session_) tids_.clear();
+        refused(focused.size());
+        return;
+      }
+    }
+
     size_t n = all_.size();
     if (try_threads(all_, n)) return;
     if (n > 1) {
@@ -269,6 +313,7 @@ class FrameHint {
     since_ = now;
   }
 
+  bool production_ = false;
   void (*say_)(const char* fmt, ...);
   std::mutex lock_;  // all below
   Seams seams_;
