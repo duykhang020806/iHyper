@@ -21,19 +21,19 @@ Every task MUST have an owner agent (`Antigravity` / `Codex` / `User`) and be up
 ## Phase 2 — Independent `iHyper` Rebrand, Packaging & CI Build
 | ID | Task | Status | Owner | Notes / Output |
 | --- | --- | --- | --- | --- |
-| `T-006` | Decide final package ID (`dev.ihyper.panel`), signing strategy, and CI workflow (`.github/workflows/apk.yml`) | `TODO` | Antigravity / Codex | Log in `DECISIONS.md` |
-| `T-007` | Implement package rename (`AndroidManifest.xml`, `app/src/**`, `app/jni/display.c`, `shortcuts.xml`, authorities/sockets/actions) | `TODO` | Codex / Antigravity | Keep clean isolated commits |
-| `T-008` | Replace app label (`iHyper`), launcher icon, and boot picture/animation (`tools/gen_logo.py`, `app/res/`, `BootAnimation.java`) per `TRADEMARKS.md` | `TODO` | Antigravity / Codex | Must contain no iDroid logo assets |
-| `T-009` | Verify full APK build (GitHub Actions `xcode-27` or hybrid local build) & install side-by-side with `dev.idroid.panel` via ADB | `TODO` | Codex / Antigravity | Verify zero package/signature conflict |
+| `T-006` | Decide final package ID (`dev.ihyper.panel`), signing strategy, and CI workflow (`.github/workflows/apk.yml`) | `DONE` | Antigravity | Logged in `DECISIONS.md` (`DEC-006`, `DEC-008`); isolated display socket `@ihyper-display` & GPU socket `@dev.ihyper.panel.gpu` |
+| `T-007` | Implement package rename (`AndroidManifest.xml`, `app/src/**`, `app/jni/display.c`, `shortcuts.xml`, authorities/sockets/actions) | `DONE` | Antigravity | Moved to `dev.ihyper.panel`; host Java tests (`TorchLinkTest`, `InstallJobsTest`, `BootStatsTest`, `ExitSummaryTest`, `PhoneDisplayTest`) pass locally |
+| `T-008` | Replace app label (`iHyper`), launcher icon, and boot picture/animation (`tools/gen_logo.py`, `app/res/`, `BootAnimation.java`) per `TRADEMARKS.md` | `DONE` | Antigravity | Custom sapphire/cyan/indigo prism monogram, `#080D1A`/`#38BDF8` palette, `assets/ihyper-logo.svg`, zero robot/apple assets |
+| `T-009` | Verify full APK build (GitHub Actions `ubuntu-24.04` pipeline + release) & install side-by-side with `dev.idroid.panel` via ADB | `IN_PROGRESS` | Antigravity | CI workflow updated; triggering push + GitHub Release + ADB side-by-side verify next |
 
 ## Phase 3 — Targeted Performance Optimizations (Adreno 825 & HyperOS)
 | ID | Task | Status | Owner | Notes / Output |
 | --- | --- | --- | --- | --- |
-| `T-010` | Implement & ADB-verify HyperOS 120 Hz frame-rate strategy (`ASurfaceTransaction_setFrameRateWithChangeStrategy` + `PanelView` surface pacing) | `TODO` | Codex / Antigravity | Compare against baseline in `BENCHMARKS.md` |
-| `T-011` | Implement & ADB-verify `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT` (`LAZILY_ALLOCATED`) for Memoryless attachments in `gpu/patches/metal2vulkan` | `TODO` | Antigravity / Codex | Check pixel correctness (`metalfetch`) + Liquid Glass FPS |
-| `T-012` | Test enabling SwiftUI RenderBox GPU (`RB_DISABLE_GPU` toggle/removal) on Adreno 825 and verify stability + Status Bar/UI smoothness | `TODO` | Codex / Antigravity | Roll back or gate behind option if corruption occurs |
-| `T-013` | Profile tab/app open-close stalls (`gpu-host --trace`, `ikernel --log frames`, `#671` completion waits) and optimize compile/cache/surface-RAM defaults | `TODO` | Antigravity / Codex | Record before/after P95 & frame-gap spikes |
-| `T-014` | Evaluate compute blur / backdrop compute / render-pass blur trade-offs on Adreno 825 | `TODO` | Codex / Antigravity | Verify Liquid Glass visual accuracy & FPS |
+| `T-010` | Implement & ADB-verify HyperOS 120 Hz frame-rate strategy (`ASurfaceTransaction_setFrameRateWithChangeStrategy` + `PanelView` surface pacing) | `IN_PROGRESS` | Antigravity | Implemented `FIXED_SOURCE` >=90 Hz in `app/jni/display.c`; pending CI APK & live ADB verification |
+| `T-011` | Implement & ADB-verify `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT` (`LAZILY_ALLOCATED`) for Memoryless attachments in `gpu/patches/metal2vulkan` | `IN_PROGRESS` | Antigravity | Patch `0038` committed + Cargo tests (`pass`/`render_pass`/`floor`) passed; pending live ADB verification |
+| `T-012` | Test enabling SwiftUI RenderBox GPU (`RB_DISABLE_GPU` toggle/removal) on Adreno 825 and verify stability + Status Bar/UI smoothness | `IN_PROGRESS` | Antigravity | Patch `0039` (`BGRA10_XR` raster-order blend) + `Gpu.highPerfAdreno` + `--guest-env-for` committed; pending live ADB check |
+| `T-013` | Profile tab/app open-close stalls (`gpu-host --trace`, `ikernel --log frames`, `#671` completion waits) and optimize compile/cache/surface-RAM defaults | `IN_PROGRESS` | Antigravity | ADPF `frame_hint.hpp` filtering (`<=12` non-compile threads, 80% target, 3x spike clamp) + auto `--surface-ram 2048` committed; pending ADB bench |
+| `T-014` | Evaluate compute blur / backdrop compute / render-pass blur trade-offs on Adreno 825 | `IN_PROGRESS` | Antigravity | Defaulted compute blur/backdrop ON for `highPerfAdreno` in `Gpu.java`; pending end-to-end iHyper APK benchmark |
 | `T-015` | Verify host page-size safety (`sysconf(_SC_PAGESIZE)`) & audio/haptic/network regressions on device | `TODO` | Antigravity / Codex | Confirm no regressions |
 
 ## Phase 4 — Upstream `v0.6` Sync

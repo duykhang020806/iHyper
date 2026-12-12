@@ -1,20 +1,19 @@
 <p align="center">
-  <img src="assets/idroid-logo.svg" alt="iDroid" width="96" height="96">
+  <img src="assets/ihyper-logo.svg" alt="iHyper" width="96" height="96">
 </p>
 
-<h1 align="center">iDroid</h1>
+<h1 align="center">iHyper</h1>
 
 <p align="center">
-  Run unmodified iOS natively on Android, inside an ordinary app.<br>
-  No flashing. No root. No CPU emulation.
+  Independent performance fork of <a href="https://github.com/tiann/iDroid">tiann/iDroid</a>, tuned for Snapdragon 8s Gen 4 / Adreno 825 (Redmi Turbo 4 Pro) &amp; HyperOS.<br>
+  Installs side-by-side with official iDroid (<code>dev.ihyper.panel</code>).
 </p>
 
 <p align="center">
-  <a href="https://idroid.run/">Website</a> ·
-  <a href="https://github.com/tiann/iDroid/releases/latest">Download APK</a> ·
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">Demo Video</a> ·
-  <a href="KNOWN-ISSUES.md">Known Issues</a> ·
-  <a href="https://github.com/tiann/iDroid/discussions">Discussions</a>
+  <a href="https://github.com/duykhang020806/iHyper/releases/latest">Download APK</a> ·
+  <a href="BENCHMARKS.md">Benchmarks</a> ·
+  <a href="HANDOFF.md">Multi-Agent Handoff</a> ·
+  <a href="KNOWN-ISSUES.md">Known Issues</a>
 </p>
 
 ---

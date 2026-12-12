@@ -38,3 +38,26 @@ Log every non-obvious design choice here so neither ChatGPT Codex nor Google Ant
 - **Status:** Accepted (from prior user preference, recalled via `deja:01a2686a`, confirm if changed)
 - **Decision:** Keep iOS's interactive zoom and finger-following animations when optimizing app/tab open-close and Control Center rather than stripping animations entirely; optimize GPU/compositor throughput and shader compilation instead.
 - **Rationale:** User explicitly prefers smooth native-feeling interactive animations over disabling motion.
+
+### `DEC-006` — `ubuntu-24.04` CI Build + SHA256-Verified Mach-O Asset Hydration
+- **Date:** 2026-12-12
+- **Status:** Accepted
+- **Decision:** Rewrite `.github/workflows/apk.yml` to build all Android, NDK, Rust (`reims-vgpu`, `metal2vulkan`), Go (`fwprep`), and Turnip/libadrenotools targets on public `ubuntu-24.04` runners, while hydrating unmodified iOS-SDK guest Mach-O binaries (`reims-graphics.bundle`, `ISP.mediacapture`, `iDroidAudio.driver`, `idroid-installd`, `idroid-dns`, `clip/Payload`) from upstream `tiann/iDroid` `v0.6` APK (`sha256:a4b7cf4301c6d88008ebff44141356c4bcd71308b04e8a9189c143a6d7a6f31c`) with runtime `RGFX_VERSION` verification. Sign with `ANDROID_KEYSTORE` secret when configured, or fall back to an auto-generated keystore with a CI warning so tag releases work out of the box on forks.
+- **Rationale:** Upstream `xcode-27` is a private self-hosted runner unavailable on public forks. Hydrating unchanged Apple-SDK binaries from a pinned SHA256 release yields clean, reproducible CI releases on standard GitHub-hosted runners.
+
+### `DEC-007` — Adreno 825 + HyperOS Optimization Stack & Isolation Boundaries
+- **Date:** 2026-12-12
+- **Status:** Accepted
+- **Decision:**
+  - `gpu/patches/metal2vulkan/0038`: Mark eligible non-sampled, non-compute, non-resolve `StorageMode::Memoryless` targets `TRANSIENT_ATTACHMENT` + `LAZILY_ALLOCATED` with interrupt-safe `STORE_OP_DONT_CARE`.
+  - `gpu/patches/metal2vulkan/0039`: Emulate multi-attachment `BGRA10_XR` blending via `raster_order` in `extended_unorm_color` so `WidgetRenderer_` renders under `RB_DISABLE_GPU=0` without exceeding `MaxFragmentDualSrcAttachments = 1`.
+  - `gpu/host/frame_hint.hpp`: Filter ADPF thread membership in production to active host/display threads (`<= 12`, excluding shader compile workers) and clamp outlier compile spikes (`3 * period_ns`).
+  - `app/jni/display.c`: Request `ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE` above `90 Hz` so HyperOS LTPO holds 120 Hz steadily.
+  - `app/.../Gpu.java` + `kernel/proc.*`: Auto-enable `RB_DISABLE_GPU=0`, `CA_DISABLE_COMPUTE_BLUR=0`, `CA_DISABLE_BACKDROP_COMPUTE=0`, `--surface-ram 2048` on qualifying Adreno devices (`SM8*` / `QCS8*`, non-Turnip, >= 7.5 GiB RAM), and keep `--guest-env-for PROG:KEY=VAL` ready for surgical per-binary fallback if needed.
+- **Rationale:** Matches live Redmi Turbo 4 Pro (`Adreno 825`) Vulkan hardware caps (`raster_order=1`, `LAZILY_ALLOCATED` memory type `8`, `MaxFragmentDualSrcAttachments=1`) and A/B benchmark findings (`108.9 FPS` Control Center).
+
+### `DEC-008` — Fork Versioning Convention (`v<upstream>.<fork>`)
+- **Date:** 2026-12-12
+- **Status:** Accepted
+- **Decision:** Use numeric 4-part tags `v0.6.0.1`, `v0.6.0.2`, ... (bumping from `v0.7.0.1` after syncing upstream `v0.7`), avoiding hyphenated release tags like `v0.6-ihyper.1`.
+- **Rationale:** `UpdateCheck.java` truncates at `-` when comparing versions (`release()`), so numeric tags ensure self-update checks correctly distinguish sequential iHyper releases.
