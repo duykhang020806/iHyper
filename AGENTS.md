@@ -1,9 +1,41 @@
 # AGENTS.md
 
-Guidance for coding agents working in the iDroid repository. Read this file first; load the
-deeper references under `docs/` and `gpu/` only when your task touches those areas.
+Shared instructions for **all coding agents** (**ChatGPT Codex** and **Google Antigravity**) working in **iHyper** (fork of `tiann/iDroid`, formerly working name `OnyxDroid`), optimized specifically for **Redmi Turbo 4 Pro** (Snapdragon 8s Gen 4, Adreno 825, HyperOS China ROM).
 
-## Project overview
+Read the **iHyper Multi-Agent Protocol** below first, followed by the upstream iDroid rules and repository map. Load deeper references under `docs/` and `gpu/` only when your task touches those areas.
+
+---
+
+## iHyper Multi-Agent & Shared State Protocol (Codex + Antigravity)
+
+### 1. Mandatory Startup Read Order
+Before taking any action, planning, or editing code, every agent MUST read in order:
+1. `AGENTS.md` (this file)
+2. `HANDOFF.md` — exact current state, last completed task, active blockers, and next step
+3. `TASKS.md` — task queue with IDs and statuses (`TODO`, `IN_PROGRESS`, `BLOCKED`, `DONE`)
+4. `GOALS.md` & `PLAN.md` — optimization targets and roadmap
+5. `DEVICE.md` & `DECISIONS.md` — verified device constraints and settled architectural choices
+6. `UPSTREAM.md` / `KNOWN_BUGS.md` / `BENCHMARKS.md` — when syncing upstream, debugging, or measuring performance
+7. Query **Deja Vu (`deja` v0.25.5)** (`deja recall` / MCP `deja`) for recent sessions, previous ADB findings, and past failures before re-investigating or editing.
+
+### 2. Mandatory Checkpoint Protocol (Quota-Safe Handoff)
+Either agent may hit quota limits at any moment. **Never batch many unrecorded edits without checkpointing.** After **every single small task** (or before stopping/pausing):
+1. Update `TASKS.md` (status, owner agent, commit SHA/artifact).
+2. Update `HANDOFF.md` with: exact current branch & HEAD SHA, what changed, what was verified (and what was NOT), and the exact next task ID + commands to run.
+3. Append an entry to `CHANGELOG.md` (if code/docs/config changed).
+4. Record architectural choices in `DECISIONS.md`, ADB measurements in `BENCHMARKS.md`, and newly discovered issues in `KNOWN_BUGS.md`.
+5. Commit changes cleanly on the active fork branch with `git commit -s` (DCO sign-off). **Never leave dirty half-finished code without documenting it in `HANDOFF.md`.**
+6. Record critical non-obvious findings/user choices via `deja remember`.
+
+### 3. Fork, Packaging & Device Safety Rules
+- **Parallel installation:** iHyper MUST maintain its own Android package ID, app name, launcher/boot icon, signing key, and isolated app data directory so it installs side-by-side with official `tiann/iDroid` (`dev.idroid.panel`) without overwriting or breaking it.
+- **No destructive device actions:** Never delete existing firmware, rootfs, IPSW, or user Data volumes on the device via ADB without explicit user confirmation. Always back up config files (e.g. `gpu-host.args`, `ikernel.args`) before testing changes.
+- **ADB-first verification:** Do not claim an optimization works or improves FPS/latency unless verified via ADB on the target device (`DEVICE.md`) and recorded in `BENCHMARKS.md`.
+- **Git upstream isolation:** Never push to `upstream` (`tiann/iDroid`). Never commit directly to `upstream-main` or `main`. Develop on `ihyper` (and `exp/*` / `sync/*` branches); see `UPSTREAM.md` for the full sync & regression-test workflow.
+
+---
+
+## Project overview (upstream iDroid base)
 
 iDroid runs the user space of an unmodified iOS firmware (`iOS 27.2.1` / `24B156` for
 `iPhone14,7`) natively on arm64 Android inside an ordinary app, without root or CPU
