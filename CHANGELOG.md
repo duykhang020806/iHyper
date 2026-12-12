@@ -4,10 +4,12 @@ All notable changes to the **iHyper** fork (packaging, shared state, optimizatio
 
 ---
 
-## [Unreleased] — `ihyper` branch (based on `tiann/iDroid` `78d374c` / `v0.5-33-g78d374c`)
+## [Unreleased] — `ihyper` branch (based on `tiann/iDroid` `bb5e85d` / `v0.6`)
 
 ### Added
+- **2026-12-12 (`T-003`, `T-004`):** Connected `origin` remote (`https://github.com/duykhang020806/iHyper.git`), pushed `ihyper` and `upstream-main`. Completed live read-only ADB audit on Redmi Turbo 4 Pro (`20485178`, `onyx`, Android 17, HyperOS `OS4.0.4.0.XOLCNXM`, Adreno 825, official iDroid `v0.6` installed, `58G` free); documented live `gpu-host.log` (`20.5–39.6 ms` median frame hint vs `6.25 ms`) and `ikernel.log` findings in `DEVICE.md` and `KNOWN_BUGS.md`.
 - **2026-12-12 (`T-001`, `T-002`):** Initialized **iHyper** Git workflow (`upstream` remote locked to `no_push`, `upstream-main` mirror branch, `ihyper` development branch) and Persistent Shared Project State system (`AGENTS.md`, `GOALS.md`, `PLAN.md`, `TASKS.md`, `HANDOFF.md`, `DECISIONS.md`, `DEVICE.md`, `BENCHMARKS.md`, `UPSTREAM.md`, `KNOWN_BUGS.md`, `CHANGELOG.md`) for seamless multi-agent handoff between ChatGPT Codex and Google Antigravity.
 
 ### Changed
+- **2026-12-12 (`T-016`):** Synced upstream `tiann/iDroid` `v0.6` (`bb5e85d`) via `sync/v0.6` into `ihyper` cleanly with zero conflicts; fast-forwarded `upstream-main` and `main` to `v0.6`.
 - **2026-12-12:** Extended `AGENTS.md` with the mandatory Multi-Agent Startup Read Order, Checkpoint Protocol, and fork/device safety rules while keeping all upstream iDroid rules intact.

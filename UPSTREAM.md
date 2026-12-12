@@ -3,7 +3,7 @@
 **Upstream Repository:** `https://github.com/tiann/iDroid.git` (remote name: `upstream`, push disabled: `no_push`)
 **Local Upstream Mirror Branch:** `upstream-main` (never commit directly here)
 **Fork Primary Branch:** `ihyper` (remote `origin` once configured for user's `iHyper` GitHub fork)
-**Current Upstream Base:** `78d374c729b7c8e1edf428f74a42c13d044c09e4` (`v0.5-33-g78d374c`)
+**Current Upstream Base:** `bb5e85dde574eee6d9bfb25d044f6c4ae754efa7` (`v0.6`)
 
 ---
 
@@ -55,3 +55,4 @@ Whenever `upstream/main` has new commits or a new release tag (such as `v0.6`):
 | Date | Upstream Ref / SHA | Sync Branch | Outcome | Notes |
 | --- | --- | --- | --- | --- |
 | 2026-12-12 | `v0.5-33-g78d374c` (`78d374c7`) | Initial fork base | `DONE` | Created `upstream-main` and `ihyper` branches |
+| 2026-12-12 | `v0.6` (`bb5e85dd`) | `sync/v0.6` -> `ihyper` | `DONE` | Clean merge (0 conflicts); pulled in ADPF `frame_hint.hpp`, `VK_EXT_shader_tile_image`, Qualcomm single-colour two-subpass, aligned IOSurface rows, Turnip UI, mDNSResponder, QuickActions, etc. |

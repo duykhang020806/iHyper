@@ -10,13 +10,13 @@ Every task MUST have an owner agent (`Antigravity` / `Codex` / `User`) and be up
 | --- | --- | --- | --- | --- |
 | `T-001` | Rename `origin` → `upstream`, lock `upstream` push (`no_push`), create `upstream-main` & `ihyper` branches | `DONE` | Antigravity | Base `78d374c729b7c8e1edf428f74a42c13d044c09e4` (`v0.5-33-g78d374c`) |
 | `T-002` | Create Persistent Shared Project State files (`AGENTS.md`, `GOALS.md`, `PLAN.md`, `TASKS.md`, `HANDOFF.md`, `DECISIONS.md`, `DEVICE.md`, `BENCHMARKS.md`, `UPSTREAM.md`, `KNOWN_BUGS.md`, `CHANGELOG.md`) and commit checkpoint | `DONE` | Antigravity | Committed on `ihyper` branch |
-| `T-003` | Create GitHub fork `iHyper` from `tiann/iDroid`, configure `origin` remote, and push `ihyper` + `upstream-main` | `BLOCKED` | User + Agent | `gh` CLI not installed & no GitHub fork URL provided yet; waiting on user's fork URL / `gh` auth |
+| `T-003` | Create GitHub fork `iHyper` from `tiann/iDroid`, configure `origin` remote, and push `ihyper` + `upstream-main` | `DONE` | User + Antigravity | Remote `origin` set to `https://github.com/duykhang020806/iHyper.git`; pushed `ihyper` and `upstream-main` |
 
 ## Phase 1 — Live ADB Device Audit & Baseline
 | ID | Task | Status | Owner | Notes / Output |
 | --- | --- | --- | --- | --- |
-| `T-004` | Connect Redmi Turbo 4 Pro over ADB & verify live device hardware, HyperOS build, kernel, Vulkan driver, storage, and existing iDroid state (read-only) | `BLOCKED` | User + Agent | `adb devices -l` currently shows 0 attached devices |
-| `T-005` | Capture reproducible baseline benchmarks (boot time, Home swipe, open/close tabs/apps, Liquid Glass Control Center, Status Bar) into `BENCHMARKS.md` | `TODO` | Codex / Antigravity | Depends on `T-004`; must not alter existing firmware/data |
+| `T-004` | Connect Redmi Turbo 4 Pro over ADB & verify live device hardware, HyperOS build, kernel, Vulkan driver, storage, and existing iDroid state (read-only) | `DONE` | Antigravity | Verified `20485178` (`onyx`, Android 17, `OS4.0.4.0.XOLCNXM`, Adreno 825, `v0.6` installed, `58G` free); updated `DEVICE.md` & `KNOWN_BUGS.md` |
+| `T-005` | Capture reproducible baseline benchmarks on `v0.6` (boot time, Home swipe, open/close tabs/apps, Liquid Glass Control Center, Status Bar) into `BENCHMARKS.md` | `TODO` | Codex / Antigravity | Needs live boot of `dev.idroid.panel` `v0.6` + scripted ADB gestures / `gpu-host` & `ikernel` frame stats |
 
 ## Phase 2 — Independent `iHyper` Rebrand, Packaging & CI Build
 | ID | Task | Status | Owner | Notes / Output |
@@ -39,4 +39,5 @@ Every task MUST have an owner agent (`Antigravity` / `Codex` / `User`) and be up
 ## Phase 4 — Upstream `v0.6` Sync
 | ID | Task | Status | Owner | Notes / Output |
 | --- | --- | --- | --- | --- |
-| `T-016` | Sync with `tiann/iDroid` `v0.6` when released using `sync/v0.6` branch workflow (`UPSTREAM.md`) | `TODO` | Antigravity / Codex | Wait for upstream tag `v0.6` |
+| `T-016` | Sync with `tiann/iDroid` `v0.6` (`bb5e85dd`) using `sync/v0.6` branch workflow (`UPSTREAM.md`) | `DONE` | Antigravity | Merged cleanly into `ihyper`; `upstream-main` & `main` fast-forwarded to `v0.6` |
+| `T-017` | Sync with future `tiann/iDroid` updates (`v0.6+` / `v0.7`) using `sync/*` branch workflow | `TODO` | Antigravity / Codex | Watch `upstream/main` |
