@@ -389,6 +389,7 @@ final class Gpu {
         }
         if (highPerfAdreno(c, turnip, small)) {
             Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=0",
+                    "--guest-env-for", "WidgetRenderer*:RB_DISABLE_GPU=1",
                     "--guest-env", "CA_DISABLE_COMPUTE_BLUR=0",
                     "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=0");
         } else {

@@ -149,11 +149,23 @@ class FrameHint {
     return read_comm(tid, comm) && strncmp(comm, "reims-vgpu", 10) == 0;
   }
 
-  // In production ADPF, skip heavy background shader-compile/pool threads (`reims-vgpu.grap`)
-  // while keeping the library's display present thread (`reims-vgpu.disp`).
+  // In production ADPF, skip heavy background shader-compile/pool threads (`reims-vgpu.grap`).
   static bool worker_thread(int32_t tid) {
     char comm[16] = {};
     return read_comm(tid, comm) && strncmp(comm, "reims-vgpu.grap", 15) == 0;
+  }
+
+  // Critical Vulkan submission/completion and presentation threads that form the 120 Hz path
+  // alongside `self` (so all 5 fit within HyperOS's max_threads = 5 graphics-pipeline cap).
+  static bool critical_render_thread(int32_t tid) {
+    char comm[16] = {};
+    if (!read_comm(tid, comm)) return false;
+    return strncmp(comm, "m2v-submit", 10) == 0 ||
+           strncmp(comm, "m2v-complete", 12) == 0 ||
+           strncmp(comm, "reims-vgpu.wind", 15) == 0 ||
+           strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
+           strncmp(comm, "reims-vgpu.disp", 15) == 0 ||
+           strncmp(comm, "m2v-blocks", 10) == 0;
   }
 
   // Whether the hint service's functions and manager are here: looked up once.
@@ -251,21 +263,33 @@ class FrameHint {
     }
 
     if (production_) {
-      // Exclude async shader-compile/pool threads (`reims-vgpu.grap`) from the 120 Hz deadline
-      // session and cap critical threads so HyperOS PowerHAL does not thrash across 60-90 tids.
+      // Prioritize `self` + critical Vulkan render/completion/window threads (`m2v-submit`,
+      // `m2v-complete`, `reims-vgpu.wind`, `reims-vgpu.rt-h`) so HyperOS's 5-thread cap boosts
+      // the active frame pipeline while excluding `reims-vgpu.grap` shader-compile workers.
+      const int32_t self = seams_.self();
+      std::vector<int32_t> critical, other;
       std::vector<int32_t> focused;
       for (int32_t tid : preferred()) {
-        if (!worker_thread(tid)) focused.push_back(tid);
+        if (tid == self) {
+          focused.push_back(tid);
+        } else if (critical_render_thread(tid)) {
+          critical.push_back(tid);
+        } else if (!worker_thread(tid)) {
+          other.push_back(tid);
+        }
       }
+      focused.insert(focused.end(), critical.begin(), critical.end());
+      focused.insert(focused.end(), other.begin(), other.end());
       if (!focused.empty()) {
         constexpr size_t kProductionMaxThreads = 12;
         if (focused.size() > kProductionMaxThreads) focused.resize(kProductionMaxThreads);
         const size_t cap = platform_limit();
-        size_t n = cap && cap < focused.size() ? cap : focused.size();
+        if (cap && cap < focused.size()) focused.resize(cap);
         if (session_ && focused.size() == tids_.size() &&
             std::is_permutation(focused.begin(), focused.end(), tids_.begin())) {
           return;
         }
+        size_t n = focused.size();
         while (n >= 1) {
           if (try_threads(focused, n)) return;
           if (n == 1) break;
