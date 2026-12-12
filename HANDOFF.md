@@ -1,6 +1,6 @@
 # HANDOFF.md — Agent-to-Agent Session Handoff
 
-**Last Updated:** 2026-12-13 00:25 (+07:00)
+**Last Updated:** 2026-12-13 01:10 (+07:00)
 **Updated By:** Google Antigravity
 **Active Branch:** `ihyper` (tracking `origin/ihyper` at `https://github.com/duykhang020806/iHyper.git`)
 **Base Upstream Commit:** `bb5e85dde574eee6d9bfb25d044f6c4ae754efa7` (`v0.6`)
@@ -8,6 +8,10 @@
 ---
 
 ## 1. Current State Summary
+- **Async GPU Block Release & Live 60s Verification (`T-021` DONE):**
+  - `b545dbb` (`gpu/host/gpu-host.cpp`) moved `kRgfxAccelMethodFree` (`RGFX_CMD_BLOCK_RELEASE` + `munmap`) off the hot IPC path onto background `rel-worker` (`nice 0`), eliminating `139–527 ms` synchronous `4/0x102` stalls (user 60s trace showed `149` calls = `3.5 ms` total, `0.4 ms` max burst; effective `64.9 FPS`, `med 8.33 ms`, `p95 33.30 ms`, `>50ms` drops `74 -> 45`).
+  - Controlled `--trace` A/B proved keeping `(CA_DISABLE_COMPUTE_BLUR=0, CA_DISABLE_BACKDROP_COMPUTE=0)` beats disabling either flag on Adreno 825; `90638cd` restored `CA_DISABLE_BACKDROP_COMPUTE=0` in `app/src/dev/ihyper/panel/Gpu.java`.
+  - Installed `90638cd` (`versionCode=329`, `0.6.0.1-7-g90638cd`, key `ab9825e4`) on `20485178`; `Test` (`49007220126`) + `APK` (`49007220199`) CI and all `6` ARM64 host tests passed (`RC=0`). Next shader bottleneck if further tuning is desired: `variable_blur_*_compute` (`517` CBs `>=16ms`) & `backdrop_capture_compute_tile_lph` (`508` CBs `>=16ms`) + `4/0x105` `Submit` bursts.
 - **CPU Scheduling, ADPF & Thread-Prefix Optimization (`T-020` DONE):**
   - Persistent keystore `build/debug.keystore` (`ab9825e4`, GitHub Secret `ANDROID_KEYSTORE`) lets CI APKs upgrade `dev.ihyper.panel` directly via `adb install -r` without GitHub release tags or firmware data loss.
   - Added `reims-vgpu` patch `0021` (`#[cfg(target_os = "android")]`: `cmp-`, `rng`, `ctrl`, `rfsh`, `q-`) to break Linux 15-byte `comm` collisions (`reims-vgpu.grap`).

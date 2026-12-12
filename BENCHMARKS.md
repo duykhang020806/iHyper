@@ -81,6 +81,19 @@ All overrides were tested temporarily via `files/ikernel.args` / `files/gpu-host
   - **Device safety note:** Never inject `adb input swipe` at `y < 160` or `y > 2690` (`mAppBounds=Rect(0, 152 - 1280, 2707)`), as HyperOS steals edge swipes for its own Control Center/Home gesture bar; use `KEYCODE_BACK` inside `dev.ihyper.panel` for iOS Home.
 - **Verdict:** **KEEP**
 
+### Run 3 — `T-021`: Async GPU Block Release (`kRgfxAccelMethodFree`) + Live 60s User Sessions
+- **Date / Agent / Commits:** 2026-12-13 | Google Antigravity | `b545dbb` (`Async Free`), `90638cd` (`CA_DISABLE_BACKDROP_COMPUTE=0` restore)
+- **Root-Cause Telemetry (`0ca7f29` 60s session vs `b545dbb` `--trace` A/B):**
+  - User 60s trace on `0ca7f29` exposed `4/0x102` (`kRgfxAccelMethodFree`) synchronously blocking `backboardd` for `139.2–527.3 ms` per burst waiting on `RGFX_EVT_COMPLETE` for `RGFX_CMD_BLOCK_RELEASE`, alongside `narrow_blur_*_compute` (`t1216x2560/f115`) and `backdrop_capture_compute_tile_lph` CBs (`195.6–252.9 ms` max, `694` CBs `>=16 ms`, `42,555.8 ms` GPU total).
+  - Moving `RGFX_CMD_BLOCK_RELEASE` + `munmap` to a dedicated unboosted `rel-worker` thread (`nice 0`) in `gpu/host/gpu-host.cpp` (`b545dbb`) cut `4/0x102` wait from `139–527 ms` to `0.1–0.4 ms` (`149` calls / `3.5 ms` total over 60s, `0.4 ms` max burst).
+  - Controlled `--trace` A/B on `b545dbb` proved `(CA_DISABLE_COMPUTE_BLUR=0, CA_DISABLE_BACKDROP_COMPUTE=0)` (`longest 64.0 / 161.8 ms`, `max CB 81.0 ms`) outperforms disabling either `CA_DISABLE_COMPUTE_BLUR=1` (`longest 92.9 / 190.2 ms`, `max CB 132.5 ms`) or `CA_DISABLE_BACKDROP_COMPUTE=1` (`56.7 FPS`, `med 16.65 ms`, `p95 49.95 ms`), so `90638cd` restored `CA_DISABLE_BACKDROP_COMPUTE=0` in `app/src/dev/ihyper/panel/Gpu.java`.
+- **User 60s Interactive Comparison (passive `SurfaceFlinger --latency` + `--trace`):**
+  - `0ca7f29` baseline (`pre-Async-Free`): `2362` unique frames (`2209` active `<=80ms`), **`61.0 FPS`**, med `8.33 ms`, `p95 41.63 ms`, `p99 66.61 ms`, `>16.8ms=441 (20.0%)`, `>33.5ms=142 (6.4%)`, `>50ms=74`, top pauses `[807.6, 790.9, 599.4] ms`.
+  - `b545dbb` (`Async Free` live 60s): `3020` unique frames (`2820` active `<=80ms`), **`64.9 FPS`**, med **`8.33 ms`**, `p95` **`33.30 ms`**, `p99 66.60 ms`, `>16.8ms=526 (18.7%)`, `>33.5ms=130 (4.6%)`, `>50ms=45`, top pauses `[674.4, 599.4, 591.1] ms`, `backboardd` GPU `36,892.8 ms` (`528` CBs `>=16ms`, max `182.5 ms`), DisplayOut `0 dropped / 0 waits`, `4/0x102` max burst **`0.4 ms`**.
+  - Remaining hotspots logged on `b545dbb`: `variable_blur_copy_base_mip_compute` / `variable_blur_downsample_compute_agx2` (`517` CBs `>=16ms`), `backdrop_capture_compute_tile_lph` (`508` CBs `>=16ms`), and `4/0x105` `Submit` bursts (`max 345.5 ms`).
+- **Verification on `90638cd` (`versionCode=329`, `0.6.0.1-7-g90638cd`, key `ab9825e4`):** CI `Test` (`49007220126`) + `APK` (`49007220199`) passed; installed in-place on `20485178`; all `6` ARM64 host tests (`iokittest`, `locktest`, `pathtest`, `stattest`, `torchtest`, `waittest`) returned `RC=0`.
+- **Verdict:** **KEEP**
+
 ---
 
 ## 3. Comparison Template (Copy for Each Optimization Task)
