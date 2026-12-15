@@ -3,7 +3,10 @@ From: Dot <dot@users.noreply.local>
 Date: Mon, 14 Dec 2026 22:25:41 +0700
 Subject: [PATCH] present: avoid a temporary poster allocation for one writer
 
+A single writer needs only one retained completion poster. Keep it alive after unlocking the state without allocating a list, and preserve the existing completion-sequence check.
+
 Upstream-Status: Pending
+Signed-off-by: khang <pk.duykhang@gmail.com>
 ---
  crates/reims-vgpu/src/graphics/present.rs | 64 ++++++++++++++++-------
  1 file changed, 44 insertions(+), 20 deletions(-)
