@@ -93,6 +93,7 @@ final class WatchCase extends View {
     // How the watch is seen: degrees about its upright (positive: its right side nearer) and
     // about its level (positive: its top nearer), and what follows from them.
     private float yaw, pitch;
+    private double sinYaw, cosYaw, sinPitch, cosPitch;
     private final Matrix face = new Matrix(), faceBack = new Matrix(), middle = new Matrix(), layer = new Matrix();
     private final Path glass = new Path(), piece = new Path(), screenShape = new Path();
     private final float[] from = new float[8], to = new float[8], at = new float[3], spot = new float[2];
@@ -180,9 +181,8 @@ final class WatchCase extends View {
      * pixels, `z` behind the middle of the case's depth. Into `spot`.
      */
     private void project(float x, float y, float z) {
-        double a = Math.toRadians(yaw), b = Math.toRadians(pitch);
-        double x1 = x * Math.cos(a) + z * Math.sin(a), z1 = -x * Math.sin(a) + z * Math.cos(a);
-        double y2 = y * Math.cos(b) - z1 * Math.sin(b), z2 = y * Math.sin(b) + z1 * Math.cos(b);
+        double x1 = x * cosYaw + z * sinYaw, z1 = -x * sinYaw + z * cosYaw;
+        double y2 = y * cosPitch - z1 * sinPitch, z2 = y * sinPitch + z1 * cosPitch;
         // The case's front, seen straight, is where the eye's scale is one: the opening in it is
         // the panel's own rectangle then, which the panel is drawn in without a view of its own.
         double eye = EYE * screen.height(), front = screen.width() * DEPTH / 2;
@@ -212,6 +212,12 @@ final class WatchCase extends View {
     private void see() {
         if (screen.isEmpty()) return;
         if (!panel.canPose()) yaw = pitch = 0;  // the GPU's layer lies flat
+        // The planes and every point on the band share this rotation until the next pose.
+        double a = Math.toRadians(yaw), b = Math.toRadians(pitch);
+        sinYaw = Math.sin(a);
+        cosYaw = Math.cos(a);
+        sinPitch = Math.sin(b);
+        cosPitch = Math.cos(b);
         float depth = screen.width() * DEPTH;
         plane(-depth / 2, face);
         plane(0, middle);
@@ -292,7 +298,6 @@ final class WatchCase extends View {
         float edge = (up ? body.top : body.bottom) - screen.centerY(), sign = up ? -1 : 1;
         float z0 = depth * 0.12f, tuck = h * 0.04f;
         int base = BANDS[colour];
-        double a = Math.toRadians(yaw), b = Math.toRadians(pitch);
         fill.setShader(null);
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             // One mesh, its colours running smoothly from corner to corner of each piece.
@@ -302,8 +307,8 @@ final class WatchCase extends View {
                 float y = edge - sign * tuck + sign * (float) (radius * Math.sin(t)), z = z0 + (float) (radius * (1 - Math.cos(t)));
                 float wide = w * (BAND_WIDE + (BAND_NARROW - BAND_WIDE) * i / BAND_ALONG) * (1 + 2 * BEZEL) / 2;
                 double ny = sign * Math.sin(t), nz = -Math.cos(t);
-                double nx1 = nz * Math.sin(a), nz1 = nz * Math.cos(a);
-                double ny2 = ny * Math.cos(b) - nz1 * Math.sin(b), nz2 = ny * Math.sin(b) + nz1 * Math.cos(b);
+                double nx1 = nz * sinYaw, nz1 = nz * cosYaw;
+                double ny2 = ny * cosPitch - nz1 * sinPitch, nz2 = ny * sinPitch + nz1 * cosPitch;
                 double facing = -(nx1 * 0.35 + ny2 * 0.45 + nz2 * 0.82);
                 // Its inner side, where that is what the eye sees, is in the watch's own shade.
                 float light = nz2 > 0 ? 0.5f + 0.2f * (float) Math.max(0, -facing) : 0.62f + 0.5f * (float) Math.max(0, facing);
@@ -331,8 +336,8 @@ final class WatchCase extends View {
             float wide1 = w * (BAND_WIDE + (BAND_NARROW - BAND_WIDE) * (i + 1) / BAND_ALONG) * (1 + 2 * BEZEL) / 2;
             // The piece's face looks out of the bend: towards the eye at the case, up or down farther on.
             double tm = (t0 + t1) / 2, nx = 0, ny = sign * Math.sin(tm), nz = -Math.cos(tm);
-            double nx1 = nx * Math.cos(a) + nz * Math.sin(a), nz1 = -nx * Math.sin(a) + nz * Math.cos(a);
-            double ny2 = ny * Math.cos(b) - nz1 * Math.sin(b), nz2 = ny * Math.sin(b) + nz1 * Math.cos(b);
+            double nx1 = nx * cosYaw + nz * sinYaw, nz1 = -nx * sinYaw + nz * cosYaw;
+            double ny2 = ny * cosPitch - nz1 * sinPitch, nz2 = ny * sinPitch + nz1 * cosPitch;
             double facing = -(nx1 * 0.35 + ny2 * 0.45 + nz2 * 0.82);
             float light = nz2 > 0 ? 0.42f : 0.62f + 0.5f * (float) Math.max(0, facing);
             for (int k = 0; k < BAND_ACROSS; k++) {
