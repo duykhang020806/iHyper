@@ -272,10 +272,17 @@ constexpr uint64_t kConsumer = offsetof(RgfxRingHeader, consumer);
 constexpr uint64_t kConsumerIdle = offsetof(RgfxRingHeader, consumer_idle);
 constexpr uint64_t kArmed = offsetof(RgfxRingHeader, armed);
 
+// Borrowed for one post only: a local wire struct, or this connection's receive packet.
+// Even a deferred post copies the whole message into the ring before returning.
+struct ControlMessage {
+  const uint8_t* data;
+  size_t size;
+};
+
 template <typename T>
-std::vector<uint8_t> bytes_of(const T& message) {
-  const uint8_t* p = reinterpret_cast<const uint8_t*>(&message);
-  return std::vector<uint8_t>(p, p + sizeof(T));
+ControlMessage bytes_of(const T& message) {
+  static_assert(sizeof(T) >= sizeof(RgfxMsgHeader));
+  return {reinterpret_cast<const uint8_t*>(&message), sizeof(T)};
 }
 
 // Whether the peer of a connection that owes us nothing has gone: it sends nothing while its
@@ -1093,7 +1100,7 @@ class Host {
   }
 
   // Copies an optional wrap pad and `message` into ring 0 without publishing producer (post_lock_ held).
-  void write_ring0_record(const uint8_t* bytes, uint64_t size, uint64_t pad) {
+  uint32_t write_ring0_record(ControlMessage message, uint64_t seqno, uint64_t pad) {
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     if (pad) {
       uint32_t words[2] = {RGFX_MSG_PAD, static_cast<uint32_t>(pad)};
@@ -1101,8 +1108,16 @@ class Host {
              sizeof words);
       produced_ += pad;
     }
-    memcpy(const_cast<uint8_t*>(ring0_submit() + RGFX_RING_HEADER_SIZE + produced_ % data), bytes, size);
-    produced_ += size;
+    RgfxMsgHeader h;
+    memcpy(&h, message.data, sizeof h);
+    h.size = static_cast<uint32_t>(message.size);
+    h.seqno = seqno;
+    // As in post_run, stamp only the unpublished copy, never the caller's bytes.
+    uint8_t* at = const_cast<uint8_t*>(ring0_submit() + RGFX_RING_HEADER_SIZE + produced_ % data);
+    memcpy(at, message.data, message.size);
+    memcpy(at, &h, sizeof h);
+    produced_ += message.size;
+    return h.type;
   }
 
   // Publishes `produced_` on ring 0 and wakes the consumer if idle (post_lock_ held).
@@ -1113,21 +1128,17 @@ class Host {
   }
 
   template <typename Gone>
-  int32_t post(std::vector<uint8_t> message, uint32_t reply_type, std::vector<uint8_t>* reply,
+  int32_t post(ControlMessage message, uint32_t reply_type, std::vector<uint8_t>* reply,
                uint64_t* out_seqno, Gone gone, bool is_seed = false, uint32_t seed_order = 0) {
     uint64_t seqno;
     {
       std::lock_guard<std::mutex> posting(post_lock_);
-      RgfxMsgHeader h = {};
-      memcpy(&h, message.data(), sizeof h);
-      h.size = static_cast<uint32_t>(message.size());
-      h.seqno = seqno = ++seqno_;
-      memcpy(message.data(), &h, sizeof h);
-      const uint64_t pad = wait_ring0_room(message.size());
-      write_ring0_record(message.data(), message.size(), pad);
+      seqno = ++seqno_;
+      const uint64_t pad = wait_ring0_room(message.size);
+      const uint32_t type = write_ring0_record(message, seqno, pad);
       if (reply_type != 0) {
         std::lock_guard<std::mutex> hold(lock_);
-        waiters_.try_emplace(seqno, reply_type, h.type, is_seed, seed_order);
+        waiters_.try_emplace(seqno, reply_type, type, is_seed, seed_order);
       }
       publish_ring0();
     }
@@ -1153,17 +1164,17 @@ class Host {
     waiters_.erase(it);
     return r;
   }
-  int32_t post(std::vector<uint8_t> message, uint32_t reply_type = 0, std::vector<uint8_t>* reply = nullptr) {
-    return post(std::move(message), reply_type, reply, nullptr, [] { return false; });
+  int32_t post(ControlMessage message, uint32_t reply_type = 0, std::vector<uint8_t>* reply = nullptr) {
+    return post(message, reply_type, reply, nullptr, [] { return false; });
   }
 
   // Posts a pipeline create onto the control ring without waiting, reserving a deferred slot
   // and publishing its seqno before the device can observe the message. Returns kIOReturnNoResources
   // without touching the ring or seqno when the context or table has no free slot.
-  int32_t post_deferred(uint32_t context, std::vector<uint8_t> message, uint64_t* out_seqno,
+  int32_t post_deferred(uint32_t context, ControlMessage message, uint64_t* out_seqno,
                         const uint8_t* key) {
     std::lock_guard<std::mutex> posting(post_lock_);
-    const uint64_t pad = wait_ring0_room(message.size());
+    const uint64_t pad = wait_ring0_room(message.size);
     int slot = -1;
     {
       std::lock_guard<std::mutex> hold(lock_);
@@ -1171,13 +1182,8 @@ class Host {
     }
     if (slot < 0) return kIOReturnNoResources;
     const uint64_t seqno = ++seqno_;
-    RgfxMsgHeader h = {};
-    memcpy(&h, message.data(), sizeof h);
-    h.size = static_cast<uint32_t>(message.size());
-    h.seqno = seqno;
-    memcpy(message.data(), &h, sizeof h);
     __atomic_store_n(deferred_answers_.seqnoOf(slot), seqno, __ATOMIC_RELEASE);
-    write_ring0_record(message.data(), message.size(), pad);
+    write_ring0_record(message, seqno, pad);
     publish_ring0();
     if (out_seqno) *out_seqno = seqno;
     return kIOReturnSuccess;
@@ -1796,10 +1802,8 @@ class Host {
           q.last_producer = load64(region_ + open.complete_offset + kProducer);
           c.queues.push_back(q);
         }
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(&message);
         std::vector<uint8_t> reply;
-        post(std::vector<uint8_t>(p, p + (granted ? sizeof message : sizeof open)), RGFX_EVT_COMPLETE,
-             &reply);
+        post(granted ? bytes_of(message) : bytes_of(open), RGFX_EVT_COMPLETE, &reply);
         const uint32_t status = status_of(reply);
         if (status != RGFX_STATUS_OK) {
           std::lock_guard<std::mutex> hold(lock_);
@@ -1961,18 +1965,18 @@ class Host {
         }
         int32_t r = kIOReturnSuccess;
         if (defer_asked || found_shared) {
-          r = post_deferred(c.context, std::vector<uint8_t>(struct_in, struct_in + size), &seqno,
-                            shared_asked ? shared_key : nullptr);
+          r = post_deferred(c.context, {struct_in, size}, &seqno, shared_asked ? shared_key : nullptr);
           deferred = (r == kIOReturnSuccess);
           if (r == kIOReturnNoResources) r = kIOReturnSuccess;
           if (deferred && shared_asked) {
             shared_hit = true;
             kept.header.seqno = seqno;
-            reply = bytes_of(kept);
+            const auto bytes = bytes_of(kept);
+            reply.assign(bytes.data, bytes.data + bytes.size);
           }
         }
         if (!deferred && r == kIOReturnSuccess) {
-          r = post(std::vector<uint8_t>(struct_in, struct_in + size), reply_type, &reply, &seqno, gone);
+          r = post({struct_in, size}, reply_type, &reply, &seqno, gone);
           if (r == kIOReturnSuccess && pipeline && shared_pipelines_) {
             std::lock_guard<std::mutex> hold(lock_);
             shared_pipelines_->learn(reply.data(), static_cast<uint32_t>(reply.size()));
@@ -2947,10 +2951,10 @@ class Host {
     message.pages.length = length;
     message.cache.flags = RGFX_SURFACE_PAGES_CACHED;
     if (with_layout) memcpy(&message.layout, struct_in, sizeof message.layout);
-    std::vector<uint8_t> bytes(with_layout ? sizeof message : size_t{RGFX_SURFACE_PAGES_LAYOUT_OFFSET});
-    memcpy(bytes.data(), &message, bytes.size());
+    auto bytes = bytes_of(message);
+    if (!with_layout) bytes.size = RGFX_SURFACE_PAGES_LAYOUT_OFFSET;
     std::vector<uint8_t> reply;
-    const int32_t r = post(std::move(bytes), RGFX_EVT_COMPLETE, &reply, nullptr, gone);
+    const int32_t r = post(bytes, RGFX_EVT_COMPLETE, &reply, nullptr, gone);
     const uint32_t status = r == kIOReturnSuccess ? status_of(reply) : RGFX_STATUS_REFUSED;
     if (r != kIOReturnSuccess || status != RGFX_STATUS_OK) {
       {
@@ -3454,10 +3458,8 @@ class Host {
         message.gen.cpu_gen = it->second.cpu_gen;
       }
     }
-    std::vector<uint8_t> bytes(cached ? sizeof message : sizeof message.show);
-    memcpy(bytes.data(), &message, bytes.size());
     uint64_t seqno = 0;
-    post(std::move(bytes), 0, nullptr, &seqno, [] { return false; });
+    post(cached ? bytes_of(message) : bytes_of(message.show), 0, nullptr, &seqno, [] { return false; });
     presents_[seqno] = surface;
     shown_surface_ = surface;
     shown_seqno_ = seqno;
