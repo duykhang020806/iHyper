@@ -5,6 +5,7 @@
 // while still firing timers, workloop watchdog recovery, and NECP route ticks.
 #include <dirent.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -252,6 +253,39 @@ int main() {
   check(!note.err && note.v0 == 1 && event.ident == watch.ident && event.fflags == watch.fflags &&
             !(event.flags & 0x4000),
         "first EVFILT_PROC delivers NOTE_EXEC");
+
+  // 6. One-shot epoll registration shared by two filters. Delivering WRITE
+  // must rearm the other watch without another kevent change from the guest.
+  // SOCK sees the connection too, but only subscribes to the later peer FIN.
+  for (bool sock : {false, true}) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
+      check(false, "create socket pair");
+      continue;
+    }
+    Kevent64 changes[2]{};
+    for (auto& c : changes) {
+      c.ident = pair[0];
+      c.flags = 0x81;  // EV_ADD | EV_DISPATCH: no rearm on collection
+    }
+    changes[0].filter = sock ? -13 : -1;  // EVFILT_SOCK or EVFILT_READ
+    changes[0].fflags = sock ? 2 : 0;     // SOCKEV_READCLOSED
+    changes[1].filter = -2;               // EVFILT_WRITE
+    uint64_t fd_args[8] = {kq, reinterpret_cast<uint64_t>(changes), 2, reinterpret_cast<uint64_t>(&event), 1,
+                           0, reinterpret_cast<uint64_t>(&to), 0};
+    auto writable = kevent::kevent(ctx, 369, fd_args);
+    check(!writable.err && writable.v0 == 1 && event.ident == changes[1].ident &&
+              event.filter == -2 && !(event.flags & 0x4000), "WRITE fires first");
+    check(sock ? shutdown(pair[1], SHUT_WR) == 0 : write(pair[1], "x", 1) == 1, "signal peer");
+    fd_args[1] = fd_args[2] = 0;
+    auto next = kevent::kevent(ctx, 369, fd_args);
+    check(!next.err && next.v0 == 1 && event.ident == changes[0].ident && event.filter == changes[0].filter &&
+              !(event.flags & 0x4000) && (sock ? event.fflags == 2 : event.data == 1),
+          sock ? "SOCK still reports peer FIN after WRITE" : "READ still reports data after WRITE");
+    kevent::fd_closed(pair[0]);
+    close(pair[0]);
+    close(pair[1]);
+  }
 
   int endpoints[2];
   if (pipe(endpoints)) return 1;

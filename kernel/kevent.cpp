@@ -460,23 +460,28 @@ uint32_t epoll_events(const Knote& k) {
   return 0;
 }
 
+void set_epoll_events(int fd, uint32_t events) {
+  if (!events) {
+    epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
+    return;
+  }
+  epoll_event ev{};
+  ev.data.fd = fd;
+  ev.events = events | EPOLLONESHOT;
+  if (epoll_ctl(g_epoll, EPOLL_CTL_MOD, fd, &ev) != 0) epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev);
+}
+
 // epoll has one registration per fd. Network.framework watches the same socket
 // for incoming data and completion of a nonblocking connect at the same time.
 void update_epoll(int fd) {
   if (g_epoll < 0) return;
-  epoll_event ev{};
-  ev.data.fd = fd;
+  uint32_t events = 0;
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
-    ev.events |= epoll_events(k);
+    events |= epoll_events(k);
   }
-  if (!ev.events) {
-    epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
-    return;
-  }
-  ev.events |= EPOLLONESHOT;
-  if (epoll_ctl(g_epoll, EPOLL_CTL_MOD, fd, &ev) != 0) epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev);
+  set_epoll_events(fd, events);
 }
 
 // EPOLL_CTL_MOD polls again, so sharing the one-shot registration with
@@ -554,11 +559,17 @@ void* epoll_main(void*) {
         activate(j);
         continue;
       }
+      // With g_lock held, only the current knote changes its interest. Collect
+      // the surviving mask here instead of scanning the table again for this fd.
+      uint32_t remaining = 0;
       for (int j = 0; j < g_knote_end; ++j) {
         auto& k = g_knotes[j];
         if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
         uint32_t ready = epoll_events(k);
-        if (!(events & (ready | EPOLLERR | EPOLLHUP))) continue;
+        if (!(events & (ready | EPOLLERR | EPOLLHUP))) {
+          remaining |= ready;
+          continue;
+        }
         k.in_epoll = false;
         if (k.kev.filter == EVFILT_SOCK) {
           // A server may send the response and FIN together. Network.framework still
@@ -572,7 +583,9 @@ void* epoll_main(void*) {
           }
           // A newly asserted flag triggers delivery of all requested current levels.
           if (!(k.sock_state & ~previous & k.kev.fflags)) {
-            k.in_epoll = epoll_events(k) != 0;
+            uint32_t next = epoll_events(k);
+            k.in_epoll = next != 0;
+            remaining |= next;
             continue;
           }
         } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP)) : (events & EPOLLHUP)) {
@@ -580,7 +593,7 @@ void* epoll_main(void*) {
         }
         activate(j);
       }
-      update_epoll(fd);
+      set_epoll_events(fd, remaining);
     }
   }
   return nullptr;
