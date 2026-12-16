@@ -20,9 +20,9 @@ import java.nio.ByteOrder;
 /**
  * The client end of ikernel's battery link (kernel/hostlink.h): Android's BatteryManager is
  * the phone's fuel gauge, and what it says becomes the battery iOS's powerd reads
- * (kernel/battery.h). The link is up with the panel's; this reconnects for as long as the
- * app process lives, since iOS goes on running in the background and the battery goes on
- * changing there.
+ * (kernel/battery.h). The link is up with the panel's; this reconnects even in the background,
+ * where iOS goes on running and the battery goes on changing. Only a powered-off system
+ * waits for the next boot.
  *
  * The same link carries location fixes from LocationLink via {@link #post}, tagged by their
  * magic. The latest record of each type goes over every new connection, the battery's first.
@@ -209,7 +209,7 @@ final class BatteryLink {
             } catch (IOException e) {
                 lost(s);
                 try {
-                    Thread.sleep(1000);
+                    Kernel.awaitLinkRetry();
                 } catch (InterruptedException x) {
                     return;
                 }

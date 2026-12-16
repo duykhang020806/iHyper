@@ -25,8 +25,8 @@ import java.nio.ByteOrder;
  * The client end of ikernel's torch link (kernel/hostlink.h): bridges iOS flashlight
  * requests (/dev/idroid-torch) to Android's hardware camera LED via CameraManager
  * (setTorchMode / API 33+ turnOnTorchWithStrengthLevel, neither of which requires the
- * CAMERA permission). Reconnects for as long as the app process lives and turns the torch
- * off if iDroid turned it on and the guest disconnects or shuts down.
+ * CAMERA permission). Reconnects even in the background until power off, and turns the
+ * torch off if iDroid turned it on and the guest disconnects or shuts down.
  */
 final class TorchLink {
     private static final String TAG = "iDroid";
@@ -339,7 +339,7 @@ final class TorchLink {
             } catch (IOException e) {
                 lost(s);
                 try {
-                    Thread.sleep(1000);
+                    Kernel.awaitLinkRetry();
                 } catch (InterruptedException x) {
                     turnOffIfOwned();
                     return;

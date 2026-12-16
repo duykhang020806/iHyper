@@ -39,6 +39,9 @@ final class Kernel {
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
+    private static final Object linkPower = new Object();
+    private static boolean poweredOff;  // under linkPower, only after an explicit shutdown
+
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
     private Kernel() { }
@@ -69,7 +72,39 @@ final class Kernel {
         return boot(c, true);
     }
 
+    // A disconnected battery or torch link normally retries once a second, even in the
+    // background. After power off there is nothing to connect to until the next boot.
+    static void awaitLinkRetry() throws InterruptedException {
+        final long interval = 1000;
+        long delay = interval;
+        while (true) {
+            Thread.sleep(delay);
+            long parked;
+            synchronized (linkPower) {
+                if (!poweredOff) return;
+                parked = android.os.SystemClock.uptimeMillis();
+                while (poweredOff) linkPower.wait();
+            }
+            // Keep the old retry cadence. Connecting exactly when the process starts
+            // can miss its new battery listener and stall boot for a whole second.
+            long phase = (android.os.SystemClock.uptimeMillis() - parked) % interval;
+            if (phase == 0) return;
+            delay = interval - phase;
+        }
+    }
+
     private static State boot(Context c, boolean safe) {
+        State state = launch(c, safe);
+        if (state == State.RUNNING) {
+            synchronized (linkPower) {
+                poweredOff = false;
+                linkPower.notifyAll();
+            }
+        }
+        return state;
+    }
+
+    private static State launch(Context c, boolean safe) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
@@ -572,6 +607,7 @@ final class Kernel {
 
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
+        synchronized (linkPower) { poweredOff = true; }
         BackgroundService.stop();
         WifiLink.stop();
         ExitReport.finish();
