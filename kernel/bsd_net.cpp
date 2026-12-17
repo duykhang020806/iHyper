@@ -2677,12 +2677,33 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  // Local (AF_UNIX) peer PID: Darwin SOL_LOCAL (0), LOCAL_PEERPID (2) returns the peer's
+  // guest PID translated from Linux SO_PEERCRED.
+  if (domain == AF_UNIX && get && level == 0 && opt == 2) {
+    if (!a[3] || !a[4]) return Sys::fail(d::EFAULT_);
+    uint32_t cap = 0;
+    if (!copy_in(&cap, a[4], sizeof cap)) return Sys::fail(d::EFAULT_);
+    if (cap < sizeof(int32_t)) return Sys::fail(d::EINVAL_);
+    ucred peer{};
+    socklen_t peer_len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) < 0) return Sys::fail(d::err(errno));
+    int32_t gpid = peer.pid > 0 ? proc::guest_pid_of(peer.pid) : -1;
+    if (gpid <= 0) return Sys::fail(d::ESRCH_);
+    uint32_t out_len = sizeof gpid;
+    if (!copy_out(a[3], &gpid, sizeof gpid) || !copy_out(a[4], &out_len, sizeof out_len))
+      return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
   // SO_TYPE describes the socket itself, even for local socket pairs.  Programs
   // such as libuv use it to decide how those descriptors carry stdio.
   const bool type_query = get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX;
   const bool route_type = type_query && net_route_fd(fd);
-  if (domain != AF_INET && domain != AF_INET6 &&
+  // Local sockets also have real send/receive deadlines and readable data.
+  // Use the same Darwin timeval and SO_NREAD conversions as Internet sockets.
+  const bool local_io = domain == AF_UNIX && level == 0xffff &&
+                        (opt == 0x1005 || opt == 0x1006 || (get && opt == 0x1020));
+  if (domain != AF_INET && domain != AF_INET6 && !local_io &&
       !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0) && !type_query) {
     // Local socket pairs and inert control sockets have advisory options.
     if (get && a[3] && a[4]) {

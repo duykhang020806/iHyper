@@ -370,6 +370,13 @@ public final class SettingsActivity extends Activity {
                         prefs.edit().putBoolean(MainActivity.NAV_BAR, checked).apply();
                         button.post(this::render);
                     });
+            boolean room = prefs.getBoolean(MainActivity.STATUS_ROOM, false);
+            ui.switchRow(g, getString(R.string.settings_status_room),
+                    getString(room ? R.string.settings_status_room_on : R.string.settings_status_room_off), room,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.STATUS_ROOM, checked).apply();
+                        button.post(this::render);
+                    });
         }
         if (current == Device.PAD) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -512,6 +519,53 @@ public final class SettingsActivity extends Activity {
                         MicLink.toggle(this, checked);
                         button.post(this::render);
                     });
+        }
+        if (Device.current(this) == Device.PHONE && SileoBootstrap.available(
+                new java.io.File(getApplicationInfo().sourceDir), new java.io.File(Kernel.home(this), "root"))) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            String key = SileoBootstrap.ENABLED + Device.current(this).model;
+            boolean sileoOn = prefs.getBoolean(key, false);
+            String tweaksKey = SileoBootstrap.TWEAKS_ENABLED + Device.current(this).model;
+            boolean tweaksOn = sileoOn && prefs.getBoolean(tweaksKey, false);
+            LinearLayout jbGroup = group(null);
+            ui.switchRow(jbGroup, getString(R.string.settings_sileo),
+                    getString(R.string.settings_sileo_detail), sileoOn,
+                    (button, checked) -> {
+                        if (!checked) {
+                            prefs.edit().putBoolean(key, false).putBoolean(tweaksKey, false).apply();
+                            button.post(this::render);
+                            return;
+                        }
+                        button.setChecked(false);
+                        Dialogs.builder(this)
+                                .setTitle(R.string.settings_sileo_confirm)
+                                .setMessage(R.string.settings_sileo_warning)
+                                .setNegativeButton(android.R.string.cancel, null)
+                                .setPositiveButton(R.string.settings_sileo_enable, (dialog, which) -> {
+                                    prefs.edit().putBoolean(key, true).apply();
+                                    render();
+                                }).show();
+                    });
+            if (sileoOn) {
+                ui.switchRow(jbGroup, getString(R.string.settings_tweaks),
+                        getString(R.string.settings_tweaks_detail), tweaksOn,
+                        (button, checked) -> {
+                            if (!checked) {
+                                prefs.edit().putBoolean(tweaksKey, false).apply();
+                                return;
+                            }
+                            button.setChecked(false);
+                            Dialogs.builder(this)
+                                    .setTitle(R.string.settings_tweaks_confirm)
+                                    .setMessage(R.string.settings_tweaks_warning)
+                                    .setNegativeButton(android.R.string.cancel, null)
+                                    .setPositiveButton(R.string.settings_tweaks_enable, (dialog, which) -> {
+                                        prefs.edit().putBoolean(tweaksKey, true).apply();
+                                        render();
+                                    }).show();
+                        });
+            }
+            ui.footer(jbGroup, Device.current(this).words(getString(R.string.display_next_boot)));
         }
         g = group(null);
         ui.switchRow(g, getString(R.string.settings_performance),
