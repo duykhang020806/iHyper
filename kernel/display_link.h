@@ -42,7 +42,7 @@
 #pragma once
 #include <stdint.h>
 
-#define IDROID_DISPLAY_LINK_NAME "idroid-display"
+#define IDROID_DISPLAY_LINK_NAME "idroid-display-exp"
 
 enum {
   kDisplayBuffer = 0x46424449,    // 'IDBF'
