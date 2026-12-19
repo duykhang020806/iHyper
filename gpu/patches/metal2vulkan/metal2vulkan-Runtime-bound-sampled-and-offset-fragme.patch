@@ -1,0 +1,3070 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 07:38:01 +0700
+Subject: [PATCH] metal2vulkan, Runtime: bound sampled and offset fragment
+ shadow reads
+
+Extend SPIR-V fragment requirement analysis and runtime shadow tracking
+so fragment reads using offset OpImageFetch or clamped
+FragCoord + offset sampled coordinates (including pair_scaled pixel
+reads) bound their shadow copies to scissor +/- conservative pixel
+margin instead of copying whole textures.
+
+Changes:
+- metal2vulkan: add BoundedPixelRead and StagePixelReads (stage_pixel_reads)
+  analyzing offset image fetches and FragCoord-based sampled reads (checking
+  explicit/implicit lod0, constexpr non-repeating modes, normalized UV
+  clamping, and conservative linear/helper radius up to MAX_BOUNDED_RADIUS = 64);
+  wire bounded_pixel_reads through StageInterface, StageModule, codec, linker,
+  cache version bumps (SEMANTICS 2490, ARTIFACT_FORMAT 637, RUNTIME 2634), and
+  api_signatures.tsv (including upstream add_submitted_handler delta).
+- metal2vulkan-runtime: validate TextureType::Type2D, sample_count == 1, base
+  level/layer match, level_zero / single-mip, and non-repeating sampler modes
+  at encode time via bounded_read_margin / bounded_read_allows_samplers and
+  shadow::bounded_pixel / read_areas_bounded.
+
+Upstream-Status: Pending
+Signed-off-by: khang <pk.duykhang@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/render.rs     |   43 +-
+ .../src/render_encoder.rs                     |  130 +-
+ crates/metal2vulkan-runtime/src/sampler.rs    |    4 +
+ crates/metal2vulkan-runtime/src/shadow.rs     |   73 +-
+ .../src/tests/indirect.rs                     |    1 +
+ .../src/tests/translator_fields.rs            |    1 +
+ crates/metal2vulkan-runtime/src/texture.rs    |   11 +-
+ crates/metal2vulkan/src/cache/codec.rs        |   15 +-
+ crates/metal2vulkan/src/cache/mod.rs          |    2 +-
+ crates/metal2vulkan/src/pipeline/api_tests.rs |    2 +
+ crates/metal2vulkan/src/pipeline/artifact.rs  |    7 +-
+ crates/metal2vulkan/src/pipeline/compile.rs   |   13 +-
+ .../metal2vulkan/src/pipeline/compile/api.rs  |    1 +
+ .../src/pipeline/compile/stage_bound.rs       |   14 +-
+ crates/metal2vulkan/src/pipeline/interface.rs |   53 +
+ crates/metal2vulkan/src/pipeline/link/band.rs |    1 +
+ crates/metal2vulkan/src/pipeline/link/mesh.rs |    1 +
+ .../src/pipeline/link/tessellation/mod.rs     |    1 +
+ .../metal2vulkan/src/pipeline/link/tests.rs   |    1 +
+ crates/metal2vulkan/src/pipeline/mod.rs       |    6 +-
+ .../src/spirv/requirements/mod.rs             |    2 +-
+ .../src/spirv/requirements/own_pixel.rs       | 1602 ++++++++++++++++-
+ .../src/spirv/requirements/own_pixel/tests.rs |  415 ++++-
+ crates/metal2vulkan/tests/api_signatures.tsv  |   10 +
+ crates/metal2vulkan/tests/api_surface.rs      |    1 +
+ 25 files changed, 2334 insertions(+), 76 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index f120d0e4a39d11c88422627b84d2cfed12dcf30d..f71bfe80f8d9e1436677dcdabb43e191f5ce6c90 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -127,11 +127,10 @@ use metal2vulkan::metal::{
+     BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
+ };
+ use metal2vulkan::pipeline::{
+-    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState,
+-    MeshPipelineDescriptor,
+-    NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
+-    RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
+-    StageEntries, StageSource, VertexStride,
++    specialize, Axis, BoundedPixelRead, BufferKind, CombinedSampler, DescriptorSetLayout,
++    GraphicsState, MeshPipelineDescriptor, NumberedSampler, PrecisionNote, PushField, PushLoc,
++    RenderPipeline, RenderPipelineDescriptor, RenderPipelineKeys, RuntimeFact, SamplerRef,
++    SlotClass, SlotInterface, SlotRef, SpecKey, Stage, StageEntries, StageSource, VertexStride,
+ };
+ use metal2vulkan::Budget;
+ use std::ffi::CString;
+@@ -385,6 +384,10 @@ pub(crate) struct Draws {
+     /// (`StageModule::own_pixel_textures`), sorted: what a draw copies of an attachment it reads
+     /// through one on a device without the attachment feedback loop (`crate::shadow`).
+     pub(crate) own_pixel: Vec<u32>,
++    /// The fragment function's texture slots not in `own_pixel` whose reads stay within a
++    /// constant pixel margin around `FragCoord` (`StageModule::bounded_pixel_reads`), sorted by
++    /// slot.
++    pub(crate) bounded_pixel: Vec<BoundedPixelRead>,
+     /// The colour attachments the fragment function reads at its own pixel (`[[color(n)]]`)
+     /// through the element a draw pushes for each (`PushField::FetchedColor`), sorted: each an
+     /// attachment read of the pass through its texture's second element, ordered after every
+@@ -967,6 +970,7 @@ impl Bare {
+             && of_bare.fields.len() == own.fields.len()
+             && of_bare.blocks == own.blocks
+             && of_bare.own_pixel == own.own_pixel
++            && of_bare.bounded_pixel == own.bounded_pixel
+             && of_bare.fetched == own.fetched;
+         if !agree {
+             return Err(draw_input(DrawInputCause::DescriptorSet));
+@@ -1971,6 +1975,34 @@ fn draws(
+         all
+     };
+     let own_pixel = sorted(|stage| &stage.own_pixel_textures);
++    let mut bounded_pixel: Vec<BoundedPixelRead> = (pipeline.stages.iter())
++        .flat_map(|stage| &stage.bounded_pixel_reads)
++        .copied()
++        .filter(|b| own_pixel.binary_search(&b.slot).is_err())
++        .collect();
++    bounded_pixel.sort_unstable_by_key(|b| b.slot);
++    bounded_pixel.dedup_by(|later, kept| {
++        if later.slot != kept.slot {
++            return false;
++        }
++        let radius = [
++            kept.radius[0].max(later.radius[0]),
++            kept.radius[1].max(later.radius[1]),
++        ];
++        let level_zero = kept.level_zero && later.level_zero;
++        let sampled = kept.sampled || later.sampled;
++        let sampler_mask = kept.sampler_mask | later.sampler_mask;
++        let pixel_sampler_mask = kept.pixel_sampler_mask | later.pixel_sampler_mask;
++        *kept = BoundedPixelRead::new(
++            kept.slot,
++            radius,
++            level_zero,
++            sampled,
++            sampler_mask,
++            pixel_sampler_mask,
++        );
++        true
++    });
+     let in_place_textures = sorted(|stage| &stage.in_place_textures);
+     const { assert!(metal2vulkan::pipeline::IN_PLACE_COLORS <= u8::BITS) }
+     let mut in_place_colors = 0;
+@@ -1996,6 +2028,7 @@ fn draws(
+         storage_reads,
+         formatless,
+         own_pixel,
++        bounded_pixel,
+         fetched,
+         planes_fetched,
+         in_place_colors,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7f217a22139d03c2f61f9337e2ea6ced260ec199..cda0fa0b73c700bc03043d9b81111b9f2e801ab6 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -165,16 +165,16 @@ use crate::shadow::{self, Area, Copied, Held, Planned};
+ use crate::texture::{DeclaredHeaps, StorageGap, Texture, TextureInner, TextureObject};
+ use crate::visibility::Results;
+ use ash::vk;
+-use metal2vulkan::bind::alpha_test_code;
++use metal2vulkan::bind::{SamplerDescriptor, alpha_test_code};
+ use metal2vulkan::metal::format::{BICUBIC_TEXELS_UNBOUND, FormatEmulation, integer_channels_word};
+ use metal2vulkan::metal::state::{self, DepthStencilDescriptor, input_assembly};
+ use metal2vulkan::metal::{
+-    CullMode, DepthClipMode, IndexType, PrimitiveType, TessellationControlPointIndexType,
+-    TriangleFillMode, Winding,
++    CullMode, DepthClipMode, IndexType, PrimitiveType, SamplerAddressMode,
++    TessellationControlPointIndexType, TriangleFillMode, Winding,
+ };
+ use metal2vulkan::pipeline::{
+-    ConvertedPlanes, IN_PLACE, IN_PLACE_COLORS, INPUT_ATTACHMENT_SET, OwnKernel, PrecisionNote,
+-    Stage, YCbCrDraw, YCbCrStoreBlock, in_place_word,
++    BoundedPixelRead, ConvertedPlanes, IN_PLACE, IN_PLACE_COLORS, INPUT_ATTACHMENT_SET, OwnKernel,
++    PrecisionNote, Stage, YCbCrDraw, YCbCrStoreBlock, in_place_word,
+ };
+ use std::sync::Arc;
+ use std::sync::atomic::Ordering::Relaxed;
+@@ -701,6 +701,14 @@ impl Tables {
+         self.textures.get(slot as usize)?.as_deref()
+     }
+ 
++    /// The sampler descriptor bound at `slot`, where one is.
++    fn sampler(&self, slot: u32) -> Option<&SamplerDescriptor> {
++        self.samplers
++            .get(slot as usize)?
++            .as_deref()
++            .map(|inner| inner.descriptor())
++    }
++
+     /// The address of buffer slot `slot`: the buffer's plus its offset, or the bytes' copy; `nil`
+     /// where none is bound.
+     fn address(&self, slot: u32, nil: u64) -> u64 {
+@@ -5928,12 +5936,28 @@ impl RenderCommandEncoder {
+                         kind: DrawKind::AttachmentRead,
+                     }));
+                 }
+-                // What the slot reads: at the fragment's own pixel, or all its texture reaches.
++                // What the slot reads: at the fragment's own pixel, within a bounded pixel margin of
++                // the draw scissor, or all its texture reaches.
+                 let own = (table == FRAGMENT && draws.own_pixel.binary_search(&slot).is_ok())
+                     .then(|| *drawn);
++                let areas = if own.is_some() {
++                    texture.read_areas(own)
++                } else if table == FRAGMENT {
++                    let bounded = bounded_read_margin(
++                        draws,
++                        slot,
++                        texture,
++                        a,
++                        |s| self.tables[FRAGMENT].sampler(s),
++                    )
++                    .map(|margin| (*drawn, margin));
++                    texture.read_areas_bounded(bounded)
++                } else {
++                    texture.read_areas(None)
++                };
+                 found.shadow_reads.push(ShadowRead {
+                     texture: texture.clone(),
+-                    areas: texture.read_areas(own),
++                    areas,
+                     own_pixel: own.is_some(),
+                 });
+                 found.shadow_slots.push((table, slot));
+@@ -7888,3 +7912,95 @@ mod scissor_tests {
+         }
+     }
+ }
++
++/// Checks runtime preconditions for bounding fragment shadow copies of `slot` to `scissor +/- margin`.
++fn bounded_read_margin<'a>(
++    draws: &Draws,
++    slot: u32,
++    texture: &Arc<TextureInner>,
++    attachment: &crate::texture::Attachment,
++    sampler: impl Fn(u32) -> Option<&'a SamplerDescriptor>,
++) -> Option<[u32; 2]> {
++    let idx = (draws.bounded_pixel)
++        .binary_search_by_key(&slot, |b| b.slot)
++        .ok()?;
++    let bound = &draws.bounded_pixel[idx];
++    let d = TextureObject::descriptor(texture);
++    if d.texture_type != crate::TextureType::Type2D
++        || d.sample_count != 1
++        || TextureObject::base(texture) != [attachment.level, attachment.layer]
++        || (!bound.level_zero && d.mipmap_level_count != 1)
++    {
++        return None;
++    }
++    if bound.sampled && !bounded_read_allows_samplers(bound, sampler) {
++        return None;
++    }
++    Some(bound.radius)
++}
++
++fn bounded_read_allows_samplers<'a>(
++    bound: &BoundedPixelRead,
++    sampler: impl Fn(u32) -> Option<&'a SamplerDescriptor>,
++) -> bool {
++    let repeating = |mode: SamplerAddressMode| {
++        matches!(
++            mode,
++            SamplerAddressMode::Repeat | SamplerAddressMode::MirrorRepeat
++        )
++    };
++    let mut mask = bound.sampler_mask;
++    while mask != 0 {
++        let s = mask.trailing_zeros();
++        mask &= mask - 1;
++        let Some(sd) = sampler(s) else {
++            return false;
++        };
++        if repeating(sd.s_address_mode) || repeating(sd.t_address_mode) {
++            return false;
++        }
++        let need_pixel = ((bound.pixel_sampler_mask >> s) & 1) != 0;
++        if need_pixel && sd.normalized_coordinates {
++            return false;
++        }
++    }
++    true
++}
++
++#[cfg(test)]
++mod bounded_read_sampler_tests {
++    use super::bounded_read_allows_samplers;
++    use metal2vulkan::bind::SamplerDescriptor;
++    use metal2vulkan::metal::SamplerAddressMode;
++    use metal2vulkan::pipeline::BoundedPixelRead;
++
++    #[test]
++    fn runtime_sampler_gate_rejects_repeating_normalized_pair_and_unbound() {
++        let mut clamp_pixel = SamplerDescriptor::new();
++        clamp_pixel.normalized_coordinates = false;
++        let clamp_norm = SamplerDescriptor::new();
++        let mut repeat = SamplerDescriptor::new();
++        repeat.s_address_mode = SamplerAddressMode::Repeat;
++        repeat.normalized_coordinates = false;
++        let mut mirror_t = SamplerDescriptor::new();
++        mirror_t.t_address_mode = SamplerAddressMode::MirrorRepeat;
++        mirror_t.normalized_coordinates = false;
++
++        let pair_bound = BoundedPixelRead::new(0, [4, 4], true, true, 0b1, 0b1);
++        assert!(bounded_read_allows_samplers(&pair_bound, |_| Some(&clamp_pixel)));
++        assert!(!bounded_read_allows_samplers(&pair_bound, |_| Some(&clamp_norm)));
++        assert!(!bounded_read_allows_samplers(&pair_bound, |_| Some(&repeat)));
++        assert!(!bounded_read_allows_samplers(&pair_bound, |_| Some(&mirror_t)));
++        assert!(!bounded_read_allows_samplers(&pair_bound, |_| None));
++
++        // Explicitly normalized coordinates work with either normalized or pixel descriptor as long
++        // as s/t are non-repeating.
++        let norm_bound = BoundedPixelRead::new(0, [4, 4], true, true, 0b1, 0);
++        assert!(bounded_read_allows_samplers(&norm_bound, |_| Some(&clamp_norm)));
++        assert!(!bounded_read_allows_samplers(&norm_bound, |_| Some(&repeat)));
++
++        // Constexpr-only sample (`sampler_mask == 0`) needs no runtime sampler lookup.
++        let constexpr_bound = BoundedPixelRead::new(0, [2, 2], true, true, 0, 0);
++        assert!(bounded_read_allows_samplers(&constexpr_bound, |_| None));
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/sampler.rs b/crates/metal2vulkan-runtime/src/sampler.rs
+index d1575f419bb9cd0cfed9016ede995bf2583926de..f749478578e368173ad5f18263a9746161b635e2 100644
+--- a/crates/metal2vulkan-runtime/src/sampler.rs
++++ b/crates/metal2vulkan-runtime/src/sampler.rs
+@@ -191,6 +191,10 @@ enum Kind {
+ }
+ 
+ impl SamplerInner {
++    pub(crate) fn descriptor(&self) -> &SamplerDescriptor {
++        &self.descriptor
++    }
++
+     /// [`SamplerState::gpu_resource_id`], of the state itself.
+     pub(crate) fn gpu_resource_id(&self) -> ResourceId {
+         ResourceId {
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index da5f194f5e077414e904b4349ea6722a48fde49b..c163d1245c864ff5c7ceb931152dddf1820957c9 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -34,9 +34,9 @@
+ //! Where the pass cleared the attachment and the draw is the pass's first, the rendered level and
+ //! layer holds only the clear colour inside Metal's render area: where every read of that level
+ //! and layer lies in it alone and inside that area, the shadow's is cleared to the same colour
+-//! (the pass's clear value, the shadow of the attachment's format) in place of the copy, and the
+-//! rest of what the draw reads is copied. A draw of the pass recorded before, of any pipeline,
+-//! leaves the copy.
++//! (the pass's clear value, where the shadow matches its format or is an equivalent
++//! 8-bit sRGB/UNORM twin endpoint clear) in place of the copy, and the rest of what the draw
++//! reads is copied. A draw of the pass recorded before, of any pipeline, leaves the copy.
+ //!
+ //! A slot the fragment function reads only at its own pixel (`StageModule::own_pixel_textures`)
+ //! reads the rectangle of the draw's scissor, a pixel wider each way for its helper invocations,
+@@ -154,15 +154,35 @@ fn less(a: [u32; 2], b: [u32; 2]) -> Option<[u32; 2]> {
+ /// texels: the rectangle bounding the draw's `scissor` (per axis `[first, end)`), a pixel wider
+ /// each way for its helper invocations, clamped into the level as the read's coordinate is.
+ /// Empty for an empty scissor, which draws no fragment.
++#[cfg(test)]
+ pub(crate) fn own_pixel(level: u32, layer: u32, size: [u32; 2], scissor: [[u32; 2]; 2]) -> Area {
+-    let span = |[first, end]: [u32; 2], size: u32| match first < end && size > 0 {
++    bounded_pixel(level, layer, size, scissor, [1, 1])
++}
++
++/// What a draw reads through a bounded-pixel fragment slot, of a texture whose first level and
++/// layer are `level` and `layer` of its image, that level `size` texels: the rectangle bounding
++/// the draw's `scissor` (per axis `[first, end)`), expanded by `margin` texels per axis and
++/// clamped into the level. Empty for an empty scissor, which draws no fragment.
++pub(crate) fn bounded_pixel(
++    level: u32,
++    layer: u32,
++    size: [u32; 2],
++    scissor: [[u32; 2]; 2],
++    margin: [u32; 2],
++) -> Area {
++    let span = |[first, end]: [u32; 2], size: u32, r: u32| match first < end && size > 0 {
+         true => {
+             let last = size - 1;
+-            [first.saturating_sub(1).min(last), end.min(last) + 1]
++            let lo = first.saturating_sub(r).min(last);
++            let hi = end.saturating_add(r).min(size).max(lo + 1);
++            [lo, hi]
+         }
+         false => [0, 0],
+     };
+-    let (x, y) = (span(scissor[0], size[0]), span(scissor[1], size[1]));
++    let (x, y) = (
++        span(scissor[0], size[0], margin[0].max(1)),
++        span(scissor[1], size[1], margin[1].max(1)),
++    );
+     let layers = match x[0] < x[1] && y[0] < y[1] {
+         true => [layer, layer + 1],
+         false => [layer, layer],
+@@ -489,3 +509,44 @@ fn add(areas: &mut Vec<Area>, area: Area) {
+         false => areas.push(area),
+     }
+ }
++
++#[cfg(test)]
++mod bounded_tests {
++    use super::{bounded_pixel, own_pixel, Area};
++
++    #[test]
++    fn bounded_pixel_matches_own_pixel_at_unit_margin_and_expands_clamped() {
++        for size in [[100u32, 80], [1, 1], [16, 16]] {
++            for scissor in [
++                [[10, 20], [5, 15]],
++                [[0, size[0]], [0, size[1]]],
++                [[size[0].saturating_sub(1), size[0] + 5], [0, 1]],
++                [[5, 5], [5, 10]],
++            ] {
++                assert_eq!(
++                    bounded_pixel(0, 0, size, scissor, [1, 1]),
++                    own_pixel(0, 0, size, scissor),
++                    "unit margin matches own_pixel for size={size:?} scissor={scissor:?}"
++                );
++            }
++        }
++        assert_eq!(
++            bounded_pixel(2, 1, [100, 80], [[20, 40], [15, 25]], [5, 3]),
++            Area {
++                level: 2,
++                layers: [1, 2],
++                x: [15, 45],
++                y: [12, 28],
++            }
++        );
++        assert_eq!(
++            bounded_pixel(0, 0, [100, 80], [[2, 99], [1, 79]], [8, 4]),
++            Area {
++                level: 0,
++                layers: [0, 1],
++                x: [0, 100],
++                y: [0, 80],
++            }
++        );
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index 0d2ca17d062c87b4fed5524e2ce028e43902f6d7..5aebaea307c8f1301671336395cfbdbf717c41e6 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -101,6 +101,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         storage_reads: Vec::new(),
+         formatless: Vec::new(),
+         own_pixel: Vec::new(),
++        bounded_pixel: Vec::new(),
+         fetched: Vec::new(),
+         planes_fetched: Vec::new(),
+         in_place_colors: 0,
+diff --git a/crates/metal2vulkan-runtime/src/tests/translator_fields.rs b/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
+index 4be5f22b9f52b5ea9198fe64ff9006481e189b86..e6eb17c3bb41ddc76db0a3771c45531e0f97ff30 100644
+--- a/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
++++ b/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
+@@ -139,6 +139,7 @@ const STAGE_MODULE: &[(&str, Verdict)] = &[
+         Fact("what the rounding costs, which the module pays"),
+     ),
+     ("own_pixel_textures", Applied),
++    ("bounded_pixel_reads", Applied),
+     ("in_place_colors", Applied),
+     ("in_place_textures", Applied),
+     (
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index bffb1de1803195357c9261feab154eafbb2378a3..aa8434f477417374ddfb00a2dd1ae58728f9395e 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -8485,14 +8485,21 @@ pub(crate) trait TextureObject {
+     /// scissor (per axis `[first, end)`), the rectangle a fragment function that reads only at its
+     /// own pixel reads of its first level and layer; else every level and layer it reaches.
+     fn read_areas(&self, own_pixel: Option<[[u32; 2]; 2]>) -> Vec<Area> {
++        self.read_areas_bounded(own_pixel.map(|scissor| (scissor, [1, 1])))
++    }
++
++    /// As [`read_areas`](Self::read_areas), allowing an explicit `(scissor, margin)` halo for
++    /// bounded fragment reads.
++    fn read_areas_bounded(&self, bounded: Option<([[u32; 2]; 2], [u32; 2])>) -> Vec<Area> {
+         let d = &self.object().descriptor;
+         let [level, layer] = TextureInner::base(self.object());
+-        match own_pixel {
+-            Some(scissor) => vec![shadow::own_pixel(
++        match bounded {
++            Some((scissor, margin)) => vec![shadow::bounded_pixel(
+                 level,
+                 layer,
+                 [d.width, d.height],
+                 scissor,
++                margin,
+             )],
+             None => {
+                 let root = match &self.object().view {
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 06097473e99816ce7206e9ec6dcd1096c616e27d..0b17d41f80ad6502c466520be1829428120a543c 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -43,10 +43,10 @@ use crate::pipeline::graphics::{
+     TessellationState,
+ };
+ use crate::pipeline::interface::{
+-    AccessSet, BufferForm, BufferKind, BufferSlot, CommandWrites, NumberedSampler, PatchDomain,
+-    PipelineInterface, PlacedField, PushLoc, PushPlacement, SamplerSlot, SlotInterface,
+-    StageDescriptor, StageInterface, StageSpec, TessellationStage, TextureAccess, TextureSlot,
+-    ThreadgroupArgument, Window,
++    AccessSet, BoundedPixelRead, BufferForm, BufferKind, BufferSlot, CommandWrites, NumberedSampler,
++    PatchDomain, PipelineInterface, PlacedField, PushLoc, PushPlacement, SamplerSlot,
++    SlotInterface, StageDescriptor, StageInterface, StageSpec, TessellationStage, TextureAccess,
++    TextureSlot, ThreadgroupArgument, Window,
+ };
+ use crate::pipeline::layout::{
+     BindingSource, DescriptorBinding, DescriptorSetLayout, PipelineLayout, PushConstantRange,
+@@ -1105,10 +1105,13 @@ codec_enum! {
+ 
+ codec_struct! {
+     CommandWrites { operations, primitive_types, kinds }
++    BoundedPixelRead {
++        slot, radius, level_zero, sampled, sampler_mask, pixel_sampler_mask,
++    }
+     StageInterface {
+         stage, slots, threadgroup, push, descriptors, spec, io, tessellation, writes_memory, payload, reaches_command_buffers, command_writes, writes_textures,
+         reads_unbound_resources, writes_unbound_resources, unbound_storage_textures,
+-        reaches_unbound_handles, numbered_samplers, own_pixel_textures,
++        reaches_unbound_handles, numbered_samplers, own_pixel_textures, bounded_pixel_reads,
+         private_bytes, handle_float_images, in_place_colors, in_place_textures,
+         handle_image_writes,
+     }
+@@ -1299,7 +1302,7 @@ codec_struct! {
+     StageModule {
+         stage, entry_point, spirv, specialization, required_subgroup_size, stage_flags,
+         reconvergence, precision_notes, strategies, rounded_colors, own_pixel_textures,
+-        private_bytes, stats, in_place_colors, in_place_textures,
++        bounded_pixel_reads, private_bytes, stats, in_place_colors, in_place_textures,
+     }
+     SpecializationLayout { constants }
+     SpecConstant { id, key, size, default }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 0fd34754a9112874649f5a0701c5c4099d1e3156..6d0adbb8dba1c88068ce948e216ca34d554ba9ee 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 637;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2639;
++pub const RUNTIME_VERSION: u32 = 2640;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/pipeline/api_tests.rs b/crates/metal2vulkan/src/pipeline/api_tests.rs
+index c492be153033f28c722bf296251a56c072df7109..19b7bd7f6a049b78144d11230e2f3deae8a5fc4e 100644
+--- a/crates/metal2vulkan/src/pipeline/api_tests.rs
++++ b/crates/metal2vulkan/src/pipeline/api_tests.rs
+@@ -34,6 +34,7 @@ fn stage_module_bytes_are_little_endian_words() {
+         strategies: StrategyCensus::default(),
+         rounded_colors: Vec::new(),
+         own_pixel_textures: Vec::new(),
++        bounded_pixel_reads: Vec::new(),
+         in_place_colors: Vec::new(),
+         in_place_textures: Vec::new(),
+         private_bytes: 0,
+@@ -473,6 +474,7 @@ mod serde_round_trips {
+             handle_float_images: true,
+             handle_image_writes: true,
+         });
++        round_trip(&BoundedPixelRead::new(2, [4, 6], false, true, 0b101, 0b100));
+         round_trip(&RuntimeDependency {
+             fact: RuntimeFact::StorageTextureNumericType {
+                 slot: slot(Stage::Kernel, SlotClass::Texture, 0),
+diff --git a/crates/metal2vulkan/src/pipeline/artifact.rs b/crates/metal2vulkan/src/pipeline/artifact.rs
+index 8d263f1ff1a5c4c431c9dfb4aa72af4cacf763c4..dc8a208c40fb0728e41ee3630b1f592945c6ded5 100644
+--- a/crates/metal2vulkan/src/pipeline/artifact.rs
++++ b/crates/metal2vulkan/src/pipeline/artifact.rs
+@@ -11,7 +11,7 @@ use crate::cache::{Hash256, PipelineKey};
+ use crate::device::requirements::Requirements;
+ use crate::pipeline::facts::{Mechanism, RuntimeFact};
+ use crate::pipeline::graphics::GraphicsState;
+-use crate::pipeline::interface::PipelineInterface;
++use crate::pipeline::interface::{BoundedPixelRead, PipelineInterface};
+ use crate::pipeline::layout::PipelineLayout;
+ use crate::pipeline::sym::SpecKey;
+ use crate::pipeline::vertex::VertexInputState;
+@@ -83,6 +83,7 @@ fn stage_footprint(stage: &StageModule) -> u64 {
+                 + stage.in_place_colors.capacity()
+                 + stage.in_place_textures.capacity(),
+         )
++        + vector_bytes::<BoundedPixelRead>(stage.bounded_pixel_reads.capacity())
+ }
+ 
+ /// A compiled compute pipeline.
+@@ -150,6 +151,10 @@ pub struct StageModule {
+     /// rectangle bounding its scissors, a pixel wider each way for its helper invocations, on a
+     /// framebuffer below `2^24` pixels a side. Empty for every other stage.
+     pub own_pixel_textures: Vec<u32>,
++    /// The fragment texture slots not in [`own_pixel_textures`](Self::own_pixel_textures) whose
++    /// texel reads stay within a constant pixel margin around `[[position]]`
++    /// (`StageInterface::bounded_pixel_reads`). Empty for every other stage.
++    pub bounded_pixel_reads: Vec<BoundedPixelRead>,
+     /// The colour attachments this fragment stage reads in place where the pushed word says so,
+     /// sorted (`StageInterface::in_place_colors`). Empty for every other stage.
+     pub in_place_colors: Vec<u32>,
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index b3ef6fc7b4bf190dde2842a8a87045b8b5d41ea5..3b4f1835665f7d3565b4f282e4a74f55457fcfde 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -3046,7 +3046,7 @@ fn lower_bounded<K>(
+             held,
+         },
+         entry_weight,
+-        own_pixel,
++        pixel_reads,
+     ) = stage_bound::emit(r, p, bounds, m)?;
+     let spec = &ordered.spec;
+     let function_tables = spec.function_tables.clone();
+@@ -3080,7 +3080,8 @@ fn lower_bounded<K>(
+     }
+     // A fragment function's texture slots read only at the fragment's own pixel, as the module
+     // emitted without in-place reads proved them (`stage_bound::emit`).
+-    let own_pixel_textures = own_pixel.unwrap_or_default();
++    let own_pixel_textures = pixel_reads.own;
++    let bounded_pixel_reads = pixel_reads.bounded;
+     // A `half` rounded through `OpQuantizeToF16` (`QuantizeForm::Device`): the module records the
+     // native note on every profile, a result below the smallest normal half the device's.
+     let mut precision = plan.precision.clone();
+@@ -3193,7 +3194,7 @@ fn lower_bounded<K>(
+         &function_tables,
+         (reaches_command_buffers, command_writes),
+         (writes_textures, numbered_samplers),
+-        own_pixel_textures,
++        (own_pixel_textures, bounded_pixel_reads),
+         unbound,
+     );
+     let mut requirements = module.requirements.clone();
+@@ -3376,7 +3377,10 @@ fn stage_interface(
+     function_tables: &std::collections::BTreeSet<u32>,
+     (reaches_command_buffers, command_writes): (bool, crate::pipeline::interface::CommandWrites),
+     (writes_textures, numbered_samplers): (bool, Vec<crate::pipeline::interface::NumberedSampler>),
+-    own_pixel_textures: Vec<u32>,
++    (own_pixel_textures, bounded_pixel_reads): (
++        Vec<u32>,
++        Vec<crate::pipeline::interface::BoundedPixelRead>,
++    ),
+     unbound: unbound::Unbound,
+ ) -> StageInterface {
+     use crate::pipeline::interface::{BufferKind, BufferSlot};
+@@ -3434,6 +3438,7 @@ fn stage_interface(
+         reaches_unbound_handles: unbound.handles,
+         numbered_samplers,
+         own_pixel_textures,
++        bounded_pixel_reads,
+         in_place_colors: (plan.families.fragment.in_place_colors.keys().copied()).collect(),
+         in_place_textures: (plan.families.texture.in_place.keys().copied()).collect(),
+         private_bytes: plan.private_bytes,
+diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
+index 6f37c6db7dabb83921487cc8e90b662019165e8c..a6804bf210f1c0981b5494f51902baebcd56174b 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/api.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
+@@ -1675,6 +1675,7 @@ fn stage_module(c: &CompiledFunction, linked: &Linked, i: usize) -> Result<Stage
+         strategies: a.strategies.clone(),
+         rounded_colors,
+         own_pixel_textures: a.interface.own_pixel_textures.clone(),
++        bounded_pixel_reads: a.interface.bounded_pixel_reads.clone(),
+         in_place_colors: a.interface.in_place_colors.clone(),
+         in_place_textures: a.interface.in_place_textures.clone(),
+         private_bytes: a.interface.private_bytes,
+diff --git a/crates/metal2vulkan/src/pipeline/compile/stage_bound.rs b/crates/metal2vulkan/src/pipeline/compile/stage_bound.rs
+index e86da7914f426563760b730ec72b1fc2f357c816..29d79efdcbb14c92572574a9d6e92c8aecf9b14e 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/stage_bound.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/stage_bound.rs
+@@ -86,19 +86,19 @@ pub(super) fn emit(
+     p: &DeviceProfile,
+     bounds: StageBounds,
+     m: &mut Meter,
+-) -> Result<(Planned, Emitted, u64, Option<Vec<u32>>), Error> {
++) -> Result<(Planned, Emitted, u64, crate::spirv::requirements::StagePixelReads), Error> {
+     let analyzed = analyze_one(r, p, m)?;
+     let weighed = made(&analyzed, p, WidestPin::Weighed, &BTreeMap::new(), m)?;
+     if weighed.plan.stage == Stage::Fragment {
+-        let own = crate::spirv::requirements::own_pixel_textures(
++        let pixel = crate::spirv::requirements::stage_pixel_reads(
+             &weighed.emitted.module,
+             &weighed.plan.push.fields,
+             m,
+         )?;
+-        let reads = in_place(&analyzed.inputs, &weighed.plan, &own);
++        let reads = in_place(&analyzed.inputs, &weighed.plan, &pixel.own);
+         if reads.is_empty() {
+             let (planned, emitted, weight) = weighed.planned(analyzed);
+-            return Ok((planned, emitted, weight, Some(own)));
++            return Ok((planned, emitted, weight, pixel));
+         }
+         // The module emitted without the in-place reads goes, and what it holds of the ledger.
+         let held = weighed.held;
+@@ -106,11 +106,11 @@ pub(super) fn emit(
+         m.release(usize::try_from(held).unwrap_or(usize::MAX));
+         let read = made(&analyzed, p, WidestPin::Weighed, &reads, m)?;
+         let (planned, emitted, weight) = read.planned(analyzed);
+-        return Ok((planned, emitted, weight, Some(own)));
++        return Ok((planned, emitted, weight, pixel));
+     }
+     if weighed.weight <= bounds.compiled || !weighed.plan.families.simd.widest_pin {
+         let (planned, emitted, weight) = weighed.planned(analyzed);
+-        return Ok((planned, emitted, weight, None));
++        return Ok((planned, emitted, weight, Default::default()));
+     }
+     // Past the bound only as the pin's emulation: the plan keeping the pin, both held.
+     let emulated = weighed;
+@@ -125,7 +125,7 @@ pub(super) fn emit(
+     drop(off);
+     m.release(usize::try_from(held).unwrap_or(usize::MAX));
+     let (planned, emitted, weight) = on.planned(analyzed);
+-    Ok((planned, emitted, weight, None))
++    Ok((planned, emitted, weight, Default::default()))
+ }
+ 
+ /// The texture slots of `own` (those the fragment function `plan` planned reads only at the
+diff --git a/crates/metal2vulkan/src/pipeline/interface.rs b/crates/metal2vulkan/src/pipeline/interface.rs
+index d451a537b90fb21247f0f38ba8baeb18adbbd65e..d63258933e8de514851b6be0488e4fbdb25863f4 100644
+--- a/crates/metal2vulkan/src/pipeline/interface.rs
++++ b/crates/metal2vulkan/src/pipeline/interface.rs
+@@ -442,6 +442,14 @@ pub struct StageInterface {
+     /// its helper invocations, clamped as the coordinate is. Empty for every other stage.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub own_pixel_textures: Vec<u32>,
++    /// A fragment function's texture slots not in [`own_pixel_textures`](Self::own_pixel_textures)
++    /// whose every texel read stays within a constant pixel margin around `[[position]]`
++    /// (`FragCoord.xy`), sorted by slot: bounded offset fetches or normalized `FragCoord`
++    /// samples through level 0 (or level-0 implicit samples when the bound texture has 1 mip),
++    /// allowing runtime shadow copies to cover only the expanded draw scissor when the bound
++    /// texture, mip count, and sampler address modes allow. Empty for every other stage.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub bounded_pixel_reads: Vec<BoundedPixelRead>,
+     /// A fragment function's colour attachments whose `[[color(n)]]` reads take the input
+     /// attachment of their colour where bit 31 of the pushed word is set
+     /// (`LoweringInputs::input_attachments`), sorted. Empty for every other stage.
+@@ -674,3 +682,48 @@ pub struct ThreadgroupArgument {
+     /// The alignment the arena gives the argument.
+     pub alignment: u32,
+ }
++
++/// Descriptor of a fragment texture slot whose texel reads stay within a constant pixel radius of
++/// `FragCoord` ([`StageInterface::bounded_pixel_reads`]).
++#[non_exhaustive]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
++pub struct BoundedPixelRead {
++    /// Fragment texture slot index.
++    pub slot: u32,
++    /// Conservative `[x, y]` pixel margin around the draw scissor (inclusive of bilinear and quad
++    /// helper halo).
++    pub radius: [u32; 2],
++    /// Whether every access restricts reads to mip level `0` (`ExplicitLod(0)` or `OpImageFetch`).
++    /// When `false`, implicit LOD sampling is used and runtime must verify `mipmap_level_count == 1`.
++    pub level_zero: bool,
++    /// Whether any access samples through a sampler (`OpImageSample*`).
++    pub sampled: bool,
++    /// Bitmask of fragment runtime sampler slots (`0..64`, bit `s`) paired with this texture slot.
++    pub sampler_mask: u64,
++    /// Subset of `sampler_mask` whose normalization (`1 / SizeLod(0)`) is guarded by
++    /// `SamplerWord::PIXEL_COORDINATES` (`pair_scaled`), requiring `!normalized_coordinates` at
++    /// runtime.
++    pub pixel_sampler_mask: u64,
++}
++
++impl BoundedPixelRead {
++    /// Constructs a bounded-pixel read descriptor for fragment texture `slot`.
++    pub fn new(
++        slot: u32,
++        radius: [u32; 2],
++        level_zero: bool,
++        sampled: bool,
++        sampler_mask: u64,
++        pixel_sampler_mask: u64,
++    ) -> Self {
++        Self {
++            slot,
++            radius,
++            level_zero,
++            sampled,
++            sampler_mask,
++            pixel_sampler_mask,
++        }
++    }
++}
+diff --git a/crates/metal2vulkan/src/pipeline/link/band.rs b/crates/metal2vulkan/src/pipeline/link/band.rs
+index 67f172d8357c4771b0de659611b68808a3627945..cd41244e0bd1f8d5563a6dc803f73114656f1959 100644
+--- a/crates/metal2vulkan/src/pipeline/link/band.rs
++++ b/crates/metal2vulkan/src/pipeline/link/band.rs
+@@ -382,6 +382,7 @@ impl LineBand {
+                     strategies: StrategyCensus::default(),
+                     rounded_colors: Vec::new(),
+                     own_pixel_textures: Vec::new(),
++                    bounded_pixel_reads: Vec::new(),
+                     in_place_colors: Vec::new(),
+                     in_place_textures: Vec::new(),
+                     private_bytes: 0,
+diff --git a/crates/metal2vulkan/src/pipeline/link/mesh.rs b/crates/metal2vulkan/src/pipeline/link/mesh.rs
+index da59125ae73da5743e66523838e3608aa22e0f0b..14d0811bc30a7f4c3024067fc905dab81678ba51 100644
+--- a/crates/metal2vulkan/src/pipeline/link/mesh.rs
++++ b/crates/metal2vulkan/src/pipeline/link/mesh.rs
+@@ -150,6 +150,7 @@ impl Launcher {
+                 strategies: StrategyCensus::default(),
+                 rounded_colors: Vec::new(),
+                 own_pixel_textures: Vec::new(),
++                bounded_pixel_reads: Vec::new(),
+                 in_place_colors: Vec::new(),
+                 in_place_textures: Vec::new(),
+                 private_bytes: 0,
+diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+index efde7a50d25f837d78a7418f9ab183b634bc28f6..09424948b0583e4d5aac10693eecd8e51804f9ed 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+@@ -411,6 +411,7 @@ pub fn synthesized_stages(
+                 strategies: StrategyCensus::default(),
+                 rounded_colors: Vec::new(),
+                 own_pixel_textures: Vec::new(),
++                bounded_pixel_reads: Vec::new(),
+                 in_place_colors: Vec::new(),
+                 in_place_textures: Vec::new(),
+                 private_bytes: 0,
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
+index 10ce836058cf517b181d21edddaf93e7506a2d9d..2f40ce311f84c4d3633fbd5228bc6e6f23f0a814 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
+@@ -154,6 +154,7 @@ pub(super) fn iface(
+         reaches_unbound_handles: false,
+         numbered_samplers: Vec::new(),
+         own_pixel_textures: Vec::new(),
++        bounded_pixel_reads: Vec::new(),
+         in_place_colors: Vec::new(),
+         in_place_textures: Vec::new(),
+         private_bytes: 0,
+diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
+index d81f194174d5ead94595f87c477c72a54be94499..4e0b196a3b1903e68531e4df66f831de0619b6fb 100644
+--- a/crates/metal2vulkan/src/pipeline/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/mod.rs
+@@ -123,9 +123,9 @@ pub use graphics::{
+ };
+ pub use indirect_draws::IndirectDrawLayout;
+ pub use interface::{
+-    AccessSet, AttributeFetch, BufferForm, BufferKind, BufferSlot, CommandWrites, NumberedSampler,
+-    PatchDomain, PipelineInterface, PlacedField, PushLoc, PushPlacement, SamplerSlot,
+-    SlotInterface, TextureAccess, TextureSlot, ThreadgroupArgument, Window,
++    AccessSet, AttributeFetch, BoundedPixelRead, BufferForm, BufferKind, BufferSlot, CommandWrites,
++    NumberedSampler, PatchDomain, PipelineInterface, PlacedField, PushLoc, PushPlacement,
++    SamplerSlot, SlotInterface, TextureAccess, TextureSlot, ThreadgroupArgument, Window,
+ };
+ pub use layout::{
+     BindingSource, DescriptorBinding, DescriptorSetLayout, PipelineLayout, PushConstantRange,
+diff --git a/crates/metal2vulkan/src/spirv/requirements/mod.rs b/crates/metal2vulkan/src/spirv/requirements/mod.rs
+index ffcca709691cee56c1ffb00c60bbab059c30f1bc..4d68d9027cd731640ab1976d742b4d1a0f9fe729 100644
+--- a/crates/metal2vulkan/src/spirv/requirements/mod.rs
++++ b/crates/metal2vulkan/src/spirv/requirements/mod.rs
+@@ -91,7 +91,7 @@ fn independence_needed(widths: &BTreeSet<u8>) -> Independence {
+ mod own_pixel;
+ mod writes;
+ 
+-pub use own_pixel::own_pixel_textures;
++pub use own_pixel::{stage_pixel_reads, StagePixelReads};
+ pub use writes::writes_memory;
+ 
+ #[cfg(test)]
+diff --git a/crates/metal2vulkan/src/spirv/requirements/own_pixel.rs b/crates/metal2vulkan/src/spirv/requirements/own_pixel.rs
+index 81047d2fd733181bd726576a91b19be7fe2d4f77..7ec15d625bb6cc83d48f108a1d3f06fbccc64c6d 100644
+--- a/crates/metal2vulkan/src/spirv/requirements/own_pixel.rs
++++ b/crates/metal2vulkan/src/spirv/requirements/own_pixel.rs
+@@ -72,17 +72,20 @@
+ //!   either order; a select of the ID with any other value (another constant, another slot's ID),
+ //!   a select of a select, and a phi leave the slot out.
+ 
+-use std::collections::{BTreeSet, HashMap};
++use std::collections::{BTreeMap, BTreeSet, HashMap};
+ 
+ use crate::budget::Meter;
+ use crate::error::Error;
+-use crate::pipeline::interface::{PlacedField, PushLoc};
+-use crate::pipeline::sym::{HandleClass, PushField, ResourceKind, SlotClass, SlotRef};
++use crate::metal::sampler::SamplerWord;
++use crate::metal::SamplerAddressMode;
++use crate::pipeline::interface::{BoundedPixelRead, PlacedField, PushLoc};
++use crate::pipeline::sym::{HandleClass, PushField, ResourceKind, SamplerRef, SlotClass, SlotRef};
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::Value;
+ use crate::spirv::ir::{
+     BinOp, ConstKind, Constant, ConvOp, Dim, ExecModel, GlobalKind, GlslOp, ImageOperands,
+-    ImageQuery, Inst, InstNode, IoDir, Terminator, Type, TypedModule, UnOp, ValueOrigin,
++    ImageQuery, Inst, InstNode, IoDir, SampleForm, Terminator, Type, TypedModule, UnOp,
++    ValueOrigin,
+ };
+ 
+ /// No slot: a value that holds no slot's image.
+@@ -91,6 +94,22 @@ const NONE: u32 = u32::MAX;
+ /// The deepest coordinate trace followed; a deeper one leaves its slot out.
+ const MOST_STEPS: u32 = 32;
+ 
++/// Deepest coordinate trace for bounded-pixel analysis (handles normalized + clamp chains).
++const BOUNDED_STEPS: u32 = 48;
++
++/// Maximum per-axis halo radius (inclusive of helper and linear margins) for bounded shadow copies.
++const MAX_BOUNDED_RADIUS: u32 = 64;
++
++/// Maximum scalar integer constant accepted inside offset expressions.
++const MAX_CONST_OFFSET: i32 = 1024;
++
++/// Results of fragment own-pixel and bounded-pixel texture slot analysis.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct StagePixelReads {
++    pub own: Vec<u32>,
++    pub bounded: Vec<BoundedPixelRead>,
++}
++
+ /// `2^24`: a framebuffer coordinate lies below it on a framebuffer narrower and shorter than
+ /// `2^24` pixels, which the fact presumes (the module docs).
+ const FRAMEBUFFER_BOUND: f32 = 16_777_216.0;
+@@ -136,19 +155,32 @@ enum Lane {
+ /// finding one is a step whatever the number of images. The list, the table and the places are
+ /// charged to `meter` while held; what else it holds grows with the coordinates traced and the
+ /// push block's members alone.
++#[cfg(test)]
+ pub fn own_pixel_textures(
+     m: &TypedModule,
+     placed: &[PlacedField],
+     meter: &mut Meter,
+ ) -> Result<Vec<u32>, Error> {
++    Ok(stage_pixel_reads(m, placed, meter)?.own)
++}
++
++/// Analyzes fragment module `m` in one pass, returning both strict zero-offset [`own_pixel_textures`]
++/// and bounded sampled/offset [`BoundedPixelRead`] slots (mutually disjoint). Empty for any
++/// non-fragment stage.
++pub fn stage_pixel_reads(
++    m: &TypedModule,
++    placed: &[PlacedField],
++    meter: &mut Meter,
++) -> Result<StagePixelReads, Error> {
+     if m.entry().model != ExecModel::Fragment {
+-        return Ok(Vec::new());
++        return Ok(StagePixelReads::default());
+     }
+     let mut frag_coord = BTreeSet::new();
+     // The slots' variables, and each one's slot.
+     let mut seeds: Vec<(Value, u32)> = Vec::new();
+-    // Under the identity domains: the set-1 image arrays, and the push block.
++    // Under the identity domains: the set-1 image arrays, sampler arrays, and the push block.
+     let mut arrays = BTreeSet::new();
++    let mut sampler_arrays = BTreeSet::new();
+     let mut push_block = None;
+     let mut occupancy = None;
+     for g in m.globals() {
+@@ -173,6 +205,11 @@ pub fn own_pixel_textures(
+             {
+                 arrays.insert(g.value);
+             }
++            GlobalKind::Resource(slot)
++                if matches!(slot.kind, ResourceKind::Heap(HandleClass::Sampler { .. })) =>
++            {
++                sampler_arrays.insert(g.value);
++            }
+             _ => {}
+         }
+     }
+@@ -187,15 +224,41 @@ pub fn own_pixel_textures(
+             .collect(),
+         _ => Vec::new(),
+     };
++    let arg_samplers: BTreeSet<u32> = (placed.iter())
++        .filter_map(|f| match (f.field, f.loc) {
++            (PushField::SlotGuestBase(slot), PushLoc::ArgumentTable { .. })
++                if slot.class == SlotClass::Sampler =>
++            {
++                Some(slot.index)
++            }
++            _ => None,
++        })
++        .collect();
++    let pushed_samplers: Vec<(u32, SamplerBinding)> = match push_block {
++        Some(_) => (m.push_members().iter())
++            .filter_map(|member| match member.field {
++                PushField::SlotGuestBase(slot)
++                    if slot.class == SlotClass::Sampler && !arg_samplers.contains(&slot.index) =>
++                {
++                    Some((member.index, SamplerBinding::Slot(slot.index)))
++                }
++                PushField::ConstexprSampler(c) => {
++                    Some((member.index, SamplerBinding::Constexpr(c.sampler)))
++                }
++                _ => None,
++            })
++            .collect(),
++        None => Vec::new(),
++    };
+     let slots: BTreeSet<u32> = (seeds.iter().map(|&(_, slot)| slot))
+         .chain(pushed.iter().map(|&(_, slot)| slot))
+         .collect();
+     if slots.is_empty() {
+-        return Ok(Vec::new());
++        return Ok(StagePixelReads::default());
+     }
+     // A slot whose resource ID the stage reads from its parameter block, or whose levels a run of
+     // a set-1 array holds, reaches the array by no binding the analysis follows (the module docs).
+-    let mut out: BTreeSet<u32> = (placed.iter())
++    let mut own_out: BTreeSet<u32> = (placed.iter())
+         .filter_map(|f| match (f.field, f.loc) {
+             (PushField::SlotGuestBase(slot), PushLoc::ArgumentTable { .. })
+             | (PushField::TextureLevelBase(slot), _) => texture_index(slot),
+@@ -203,6 +266,8 @@ pub fn own_pixel_textures(
+         })
+         .filter(|slot| slots.contains(slot))
+         .collect();
++    let mut bounded_out = own_out.clone();
++    let mut bounded_acc: BTreeMap<u32, BoundedAcc> = BTreeMap::new();
+     // The places come first where the first pass finds the slots' elements by their definitions.
+     let mut places: Option<Vec<u32>> = None;
+     if !pushed.is_empty() {
+@@ -268,6 +333,7 @@ pub fn own_pixel_textures(
+     drop(carriers);
+     meter.release(listed);
+     let mut memo = HashMap::new();
++    let mut bound_memo = HashMap::new();
+     let mut used = Vec::new();
+     let mut id_uses = Vec::new();
+     let slot_of = |v: Value| carried.get(v.index()).copied().filter(|&slot| slot != NONE);
+@@ -282,13 +348,17 @@ pub fn own_pixel_textures(
+             Terminator::ReturnValue(v) => Some(*v),
+             _ => None,
+         };
+-        out.extend(merged.clone().chain(returned).filter_map(slot_of));
++        for slot in merged.clone().chain(returned).filter_map(slot_of) {
++            own_out.insert(slot);
++            bounded_out.insert(slot);
++        }
+         if !pushed.is_empty() {
+             id_uses.extend(merged);
+             b.term.for_each_value(|v| id_uses.push(v));
+             for v in id_uses.drain(..) {
+                 if let Some((_, slot)) = ids.part(places.as_deref().unwrap_or(&[]), v)? {
+-                    out.insert(slot);
++                    own_out.insert(slot);
++                    bounded_out.insert(slot);
+                 }
+             }
+         }
+@@ -322,34 +392,106 @@ pub fn own_pixel_textures(
+                             _ => false,
+                         };
+                     if !guard && !ids.goes_on(places, part, v, &n.inst)? {
+-                        out.insert(slot);
++                        own_out.insert(slot);
++                        bounded_out.insert(slot);
+                     }
+                 }
+             }
+             for (v, slot) in used.drain(..) {
+-                let own = match use_of(n, v) {
+-                    _ if out.contains(&slot) => true,
+-                    Use::NoTexel => true,
+-                    Use::Elsewhere => false,
++                match use_of(n, v) {
++                    Use::NoTexel => {}
++                    Use::Elsewhere => {
++                        own_out.insert(slot);
++                        bounded_out.insert(slot);
++                    }
+                     Use::Fetch { coord, ops } => {
++                        if own_out.contains(&slot) && bounded_out.contains(&slot) {
++                            continue;
++                        }
+                         if places.is_none() {
+                             places = Some(placed_results(m, meter)?);
+                         }
+-                        let trace = Trace {
+-                            m,
+-                            frag_coord: &frag_coord,
+-                            carried: &carried,
+-                            slot,
+-                            places: places.as_deref().unwrap_or(&[]),
+-                        };
+-                        trace.fetch_at_own_pixel(v, coord, ops, &mut memo)?
++                        let place_slice = places.as_deref().unwrap_or(&[]);
++                        let mut was_own = false;
++                        if !own_out.contains(&slot) {
++                            let trace = Trace {
++                                m,
++                                frag_coord: &frag_coord,
++                                carried: &carried,
++                                slot,
++                                places: place_slice,
++                            };
++                            was_own = trace.fetch_at_own_pixel(v, coord, ops, &mut memo)?;
++                            if !was_own {
++                                own_out.insert(slot);
++                            }
++                        }
++                        if !bounded_out.contains(&slot) {
++                            if was_own {
++                                bounded_acc.entry(slot).or_default().record_fetch([1, 1]);
++                            } else {
++                                let btrace = BoundedTrace {
++                                    m,
++                                    frag_coord: &frag_coord,
++                                    carried: &carried,
++                                    slot,
++                                    places: place_slice,
++                                    push_block,
++                                    sampler_arrays: &sampler_arrays,
++                                    pushed_samplers: &pushed_samplers,
++                                };
++                                match btrace.bounded_fetch(v, coord, ops, &mut bound_memo)? {
++                                    Some(radius) => {
++                                        bounded_acc.entry(slot).or_default().record_fetch(radius);
++                                    }
++                                    None => {
++                                        bounded_out.insert(slot);
++                                    }
++                                }
++                            }
++                        }
++                    }
++                    Use::Sample {
++                        form,
++                        sampled_image,
++                        coord,
++                        ops,
++                    } => {
++                        own_out.insert(slot);
++                        if !bounded_out.contains(&slot) {
++                            if places.is_none() {
++                                places = Some(placed_results(m, meter)?);
++                            }
++                            let place_slice = places.as_deref().unwrap_or(&[]);
++                            let btrace = BoundedTrace {
++                                m,
++                                frag_coord: &frag_coord,
++                                carried: &carried,
++                                slot,
++                                places: place_slice,
++                                push_block,
++                                sampler_arrays: &sampler_arrays,
++                                pushed_samplers: &pushed_samplers,
++                            };
++                            match btrace.bounded_sample(
++                                sampled_image,
++                                form,
++                                coord,
++                                ops,
++                                &mut bound_memo,
++                            )? {
++                                Some(bound) => {
++                                    bounded_acc.entry(slot).or_default().record_sample(bound);
++                                }
++                                None => {
++                                    bounded_out.insert(slot);
++                                }
++                            }
++                        }
+                     }
+-                };
+-                if !own {
+-                    out.insert(slot);
+                 }
+             }
+-            if out.len() == slots.len() {
++            if own_out.len() == slots.len() && bounded_out.len() == slots.len() {
+                 break 'blocks;
+             }
+         }
+@@ -359,7 +501,24 @@ pub fn own_pixel_textures(
+     }
+     meter.release(std::mem::size_of_val(other_uses.as_slice()));
+     meter.release(table);
+-    Ok(slots.difference(&out).copied().collect())
++    let own: Vec<u32> = slots.difference(&own_out).copied().collect();
++    let bounded = bounded_acc
++        .into_iter()
++        .filter(|(slot, acc)| {
++            acc.has_texel_access && !bounded_out.contains(slot) && own.binary_search(slot).is_err()
++        })
++        .map(|(slot, acc)| {
++            BoundedPixelRead::new(
++                slot,
++                acc.radius,
++                acc.level_zero,
++                acc.sampled,
++                acc.sampler_mask,
++                acc.pixel_sampler_mask,
++            )
++        })
++        .collect();
++    Ok(StagePixelReads { own, bounded })
+ }
+ 
+ /// Count the uses of each value outside the read-only descriptor guard. A selected array
+@@ -613,7 +772,14 @@ enum Use<'n> {
+         coord: Value,
+         ops: &'n ImageOperands,
+     },
+-    /// A sample, gather, storage access, texel pointer, call, store, select, composite, or the
++    /// `OpImageSample*` of `sampled_image` at `coord` with `ops`.
++    Sample {
++        form: SampleForm,
++        sampled_image: Value,
++        coord: Value,
++        ops: &'n ImageOperands,
++    },
++    /// A gather, storage access, texel pointer, call, store, select, composite, or the
+     /// image anywhere else.
+     Elsewhere,
+ }
+@@ -628,6 +794,18 @@ fn use_of(n: &InstNode, v: Value) -> Use<'_> {
+         Inst::ImageFetch { image, coord, ops } if *image == v && *coord != v => {
+             Use::Fetch { coord: *coord, ops }
+         }
++        Inst::ImageSample {
++            form,
++            sampled_image,
++            coord,
++            dref,
++            ops,
++        } if *sampled_image == v && *coord != v && *dref != Some(v) => Use::Sample {
++            form: *form,
++            sampled_image: *sampled_image,
++            coord: *coord,
++            ops,
++        },
+         _ => Use::Elsewhere,
+     }
+ }
+@@ -1154,3 +1332,1369 @@ impl<'m> Trace<'m> {
+         }]))
+     }
+ }
++
++#[derive(Clone, Copy, Debug)]
++enum SamplerBinding {
++    Slot(u32),
++    Constexpr(SamplerRef),
++}
++
++#[derive(Clone, Copy, Debug)]
++struct SampleBound {
++    radius: [u32; 2],
++    level_zero: bool,
++    sampler_bit: u64,
++    pixel_sampler_bit: u64,
++}
++
++struct BoundedAcc {
++    radius: [u32; 2],
++    level_zero: bool,
++    sampled: bool,
++    sampler_mask: u64,
++    pixel_sampler_mask: u64,
++    has_texel_access: bool,
++}
++
++impl Default for BoundedAcc {
++    fn default() -> Self {
++        Self {
++            radius: [0, 0],
++            level_zero: true,
++            sampled: false,
++            sampler_mask: 0,
++            pixel_sampler_mask: 0,
++            has_texel_access: false,
++        }
++    }
++}
++
++impl BoundedAcc {
++    fn record_fetch(&mut self, radius: [u32; 2]) {
++        self.radius = [self.radius[0].max(radius[0]), self.radius[1].max(radius[1])];
++        self.has_texel_access = true;
++    }
++
++    fn record_sample(&mut self, b: SampleBound) {
++        self.radius = [
++            self.radius[0].max(b.radius[0]),
++            self.radius[1].max(b.radius[1]),
++        ];
++        self.level_zero &= b.level_zero;
++        self.sampled = true;
++        self.sampler_mask |= b.sampler_bit;
++        self.pixel_sampler_mask |= b.pixel_sampler_bit;
++        self.has_texel_access = true;
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum CoordLane {
++    Other,
++    FloatConst(f32),
++    IntConst(i32),
++    FloatPixel {
++        axis: u8,
++        lo: f32,
++        hi: f32,
++    },
++    IntPixel {
++        axis: u8,
++        lo: i32,
++        hi: i32,
++    },
++    NormPixel {
++        axis: u8,
++        lo: f32,
++        hi: f32,
++    },
++    PairScaledPixel {
++        axis: u8,
++        lo: f32,
++        hi: f32,
++        sampler_slot: u32,
++    },
++    NormDelta {
++        axis: u8,
++        lo: f32,
++        hi: f32,
++    },
++    /// `1.0 - c / SizeLod(0)[axis]` for clamping normalized UVs cleanly.
++    OneMinusNormDelta {
++        axis: u8,
++        lo: f32,
++        hi: f32,
++    },
++    ImgSize(u8),
++    ImgSizeMinusOne(u8),
++    InvSize(u8),
++    PairFactor {
++        axis: u8,
++        sampler_slot: u32,
++    },
++}
++
++type CoordMemo = HashMap<(u32, Value), Vec<CoordLane>>;
++
++struct BoundedTrace<'m> {
++    m: &'m TypedModule,
++    frag_coord: &'m BTreeSet<Value>,
++    carried: &'m [u32],
++    slot: u32,
++    places: &'m [u32],
++    push_block: Option<Value>,
++    sampler_arrays: &'m BTreeSet<Value>,
++    pushed_samplers: &'m [(u32, SamplerBinding)],
++}
++
++impl<'m> BoundedTrace<'m> {
++    fn def(&self, v: Value) -> Option<&'m Inst> {
++        defined(self.m, self.places, v)
++    }
++
++    fn strip_copy(&self, mut v: Value) -> Value {
++        for _ in 0..8 {
++            match self.def(v) {
++                Some(Inst::Unary {
++                    op: UnOp::CopyObject,
++                    a,
++                }) => v = *a,
++                _ => break,
++            }
++        }
++        v
++    }
++
++    fn slot_image(&self, v: Value) -> bool {
++        self.carried.get(v.index()) == Some(&self.slot)
++    }
++
++    fn flat_2d_image_ty(&self, v: Value) -> BResult<bool> {
++        let mut ty = self.m.types().get(self.m.value(v)?.ty)?;
++        if let Type::SampledImage { image } = ty {
++            ty = self.m.types().get(*image)?;
++        }
++        Ok(matches!(ty, Type::Image(t) if t.dim == Dim::D2 && !t.arrayed && !t.multisampled))
++    }
++
++    fn base_trace(&self) -> Trace<'m> {
++        Trace {
++            m: self.m,
++            frag_coord: self.frag_coord,
++            carried: self.carried,
++            slot: self.slot,
++            places: self.places,
++        }
++    }
++
++    fn push_member_index(&self, ptr: Value) -> BResult<Option<u32>> {
++        let Some(push_block) = self.push_block else {
++            return Ok(None);
++        };
++        let Some(Inst::AccessChain { base, indices, .. }) = self.def(self.strip_copy(ptr)) else {
++            return Ok(None);
++        };
++        if *base != push_block || indices.len() != 1 {
++            return Ok(None);
++        }
++        let ValueOrigin::Const(c) = self.m.value(indices[0])?.origin else {
++            return Ok(None);
++        };
++        Ok(self
++            .m
++            .consts()
++            .scalar_bits(c)
++            .and_then(|bits| u32::try_from(bits.0).ok()))
++    }
++
++    fn null(&self, v: Value) -> BResult<bool> {
++        let ValueOrigin::Const(c) = self.m.value(v)?.origin else {
++            return Ok(false);
++        };
++        Ok(matches!(
++            self.m.consts().get(c)?.kind,
++            ConstKind::Plain(Constant::Null { .. })
++        ))
++    }
++
++    fn folded_arm(&self, t: Value, f: Value) -> BResult<Option<Value>> {
++        Ok(match (self.null(t)?, self.null(f)?) {
++            (true, false) => Some(f),
++            (false, true) => Some(t),
++            _ => None,
++        })
++    }
++
++    fn pushed_sampler_of_load(&self, mut val: Value) -> BResult<Option<SamplerBinding>> {
++        val = self.strip_copy(val);
++        if let Some(Inst::Select { t, f, .. }) = self.def(val) {
++            let Some(arm) = self.folded_arm(*t, *f)? else {
++                return Ok(None);
++            };
++            val = self.strip_copy(arm);
++        }
++        let Some(Inst::Load { ptr, .. }) = self.def(val) else {
++            return Ok(None);
++        };
++        let Some(member) = self.push_member_index(*ptr)? else {
++            return Ok(None);
++        };
++        Ok(self
++            .pushed_samplers
++            .iter()
++            .find(|&&(m, _)| m == member)
++            .map(|&(_, b)| b))
++    }
++
++    fn resolve_sampler(&self, sampled_image: Value) -> BResult<Option<SamplerBinding>> {
++        let Some(Inst::SampledImage { sampler, .. }) =
++            self.def(self.strip_copy(sampled_image))
++        else {
++            return Ok(None);
++        };
++        let Some(Inst::Load { ptr, .. }) = self.def(self.strip_copy(*sampler)) else {
++            return Ok(None);
++        };
++        let Some(Inst::AccessChain { base, indices, .. }) = self.def(self.strip_copy(*ptr)) else {
++            return Ok(None);
++        };
++        if !self.sampler_arrays.contains(base) || indices.len() != 1 {
++            return Ok(None);
++        }
++        let elem = self.strip_copy(indices[0]);
++        if let Some(Inst::CompositeExtract { composite, indices }) = self.def(elem) {
++            if matches!(indices.as_ref(), [0]) {
++                if let Some(SamplerBinding::Slot(slot)) =
++                    self.pushed_sampler_of_load(*composite)?
++                {
++                    return Ok(Some(SamplerBinding::Slot(slot)));
++                }
++            }
++            return Ok(None);
++        }
++        match self.pushed_sampler_of_load(elem)? {
++            Some(SamplerBinding::Constexpr(r)) => Ok(Some(SamplerBinding::Constexpr(r))),
++            _ => Ok(None),
++        }
++    }
++
++    fn sampler_pixel_cond(&self, mut cond: Value) -> BResult<Option<u32>> {
++        cond = self.strip_copy(cond);
++        if let Some(Inst::CompositeConstruct { parts }) = self.def(cond) {
++            if let Some(&first) = parts.first() {
++                if parts.iter().all(|&p| p == first) {
++                    cond = self.strip_copy(first);
++                }
++            }
++        }
++        let Some(Inst::Binary {
++            op: BinOp::IEqual,
++            a,
++            b,
++            ..
++        }) = self.def(cond)
++        else {
++            return Ok(None);
++        };
++        let base = self.base_trace();
++        let bit_and = if base.all_scalars(*b, SamplerWord::PIXEL_COORDINATES)? {
++            *a
++        } else if base.all_scalars(*a, SamplerWord::PIXEL_COORDINATES)? {
++            *b
++        } else {
++            return Ok(None);
++        };
++        let Some(Inst::Binary {
++            op: BinOp::BitwiseAnd,
++            a,
++            b,
++            ..
++        }) = self.def(self.strip_copy(bit_and))
++        else {
++            return Ok(None);
++        };
++        let has_pixel_bit = |v: Value| -> BResult<bool> {
++            let ValueOrigin::Const(c) = self.m.value(v)?.origin else {
++                return Ok(false);
++            };
++            Ok(self
++                .m
++                .consts()
++                .scalar_bits(c)
++                .is_some_and(|bits| (bits.0 as u32 & SamplerWord::PIXEL_COORDINATES) != 0))
++        };
++        let word = if has_pixel_bit(*b)? {
++            *a
++        } else if has_pixel_bit(*a)? {
++            *b
++        } else {
++            return Ok(None);
++        };
++        let Some(Inst::CompositeExtract { composite, indices }) = self.def(self.strip_copy(word))
++        else {
++            return Ok(None);
++        };
++        if !matches!(indices.as_ref(), [1]) {
++            return Ok(None);
++        }
++        match self.pushed_sampler_of_load(*composite)? {
++            Some(SamplerBinding::Slot(s)) => Ok(Some(s)),
++            _ => Ok(None),
++        }
++    }
++
++    fn const_int_pair(&self, v: Value) -> BResult<Option<[i32; 2]>> {
++        let ValueOrigin::Const(c) = self.m.value(v)?.origin else {
++            return Ok(None);
++        };
++        match &self.m.consts().get(c)?.kind {
++            ConstKind::Plain(Constant::Null { .. }) => Ok(Some([0, 0])),
++            ConstKind::Plain(Constant::Composite { parts, .. }) if parts.len() == 2 => {
++                let mut out = [0i32; 2];
++                for (slot, part) in out.iter_mut().zip(parts.iter()) {
++                    let Some(bits) = self.m.consts().scalar_bits(*part) else {
++                        return Ok(None);
++                    };
++                    *slot = bits.0 as u32 as i32;
++                }
++                Ok(Some(out))
++            }
++            _ => Ok(None),
++        }
++    }
++
++    fn bounded_fetch(
++        &self,
++        image: Value,
++        coord: Value,
++        ops: &ImageOperands,
++        memo: &mut CoordMemo,
++    ) -> BResult<Option<[u32; 2]>> {
++        let base = self.base_trace();
++        if !self.flat_2d_image_ty(image)? {
++            return Ok(None);
++        }
++        if ops.bias.is_some()
++            || ops.grad.is_some()
++            || ops.offset.is_some()
++            || ops.sample.is_some()
++            || ops.min_lod.is_some()
++        {
++            return Ok(None);
++        }
++        if let Some(lod) = ops.lod {
++            if !base.level_zero(lod)? {
++                return Ok(None);
++            }
++        }
++        let off = match ops.const_offset {
++            Some(off) => match self.const_int_pair(off)? {
++                Some([dx, dy])
++                    if dx.unsigned_abs() <= MAX_BOUNDED_RADIUS
++                        && dy.unsigned_abs() <= MAX_BOUNDED_RADIUS =>
++                {
++                    [dx, dy]
++                }
++                _ => return Ok(None),
++            },
++            None => [0, 0],
++        };
++        let lanes = self.lanes(coord, 0, memo)?;
++        let [CoordLane::IntPixel {
++            axis: 0,
++            lo: xlo,
++            hi: xhi,
++        }, CoordLane::IntPixel {
++            axis: 1,
++            lo: ylo,
++            hi: yhi,
++        }] = lanes.as_slice()
++        else {
++            return Ok(None);
++        };
++        let radius = |lo: i32, hi: i32, d: i32| -> Option<u32> {
++            let min_d = lo.checked_add(d)?.checked_sub(1)?;
++            let max_d = hi.checked_add(d)?.checked_add(1)?;
++            let r = min_d.abs().max(max_d.abs()).max(1) as u32;
++            (r <= MAX_BOUNDED_RADIUS).then_some(r)
++        };
++        let Some(rx) = radius(*xlo, *xhi, off[0]) else {
++            return Ok(None);
++        };
++        let Some(ry) = radius(*ylo, *yhi, off[1]) else {
++            return Ok(None);
++        };
++        Ok(Some([rx, ry]))
++    }
++
++    fn bounded_sample(
++        &self,
++        sampled_image: Value,
++        form: SampleForm,
++        coord: Value,
++        ops: &ImageOperands,
++        memo: &mut CoordMemo,
++    ) -> BResult<Option<SampleBound>> {
++        if form.proj || !self.flat_2d_image_ty(sampled_image)? {
++            return Ok(None);
++        }
++        if ops.bias.is_some()
++            || ops.grad.is_some()
++            || ops.offset.is_some()
++            || ops.sample.is_some()
++            || ops.min_lod.is_some()
++        {
++            return Ok(None);
++        }
++        let base = self.base_trace();
++        let level_zero = match (form.implicit, ops.lod) {
++            (true, None) => false,
++            (false, Some(lod)) => {
++                if !base.level_zero(lod)? {
++                    return Ok(None);
++                }
++                true
++            }
++            _ => return Ok(None),
++        };
++        let off = match ops.const_offset {
++            Some(off) => match self.const_int_pair(off)? {
++                Some([dx, dy])
++                    if dx.unsigned_abs() <= MAX_BOUNDED_RADIUS
++                        && dy.unsigned_abs() <= MAX_BOUNDED_RADIUS =>
++                {
++                    [dx, dy]
++                }
++                _ => return Ok(None),
++            },
++            None => [0, 0],
++        };
++        let (sampler_bit, bound_slot) = match self.resolve_sampler(sampled_image)? {
++            Some(SamplerBinding::Slot(s)) if s < u64::BITS => (1u64 << s, Some(s)),
++            Some(SamplerBinding::Constexpr(r)) => {
++                let Some([s, t, _]) = r.constexpr_address_modes() else {
++                    return Ok(None);
++                };
++                if is_repeating_mode(s) || is_repeating_mode(t) {
++                    return Ok(None);
++                }
++                (0u64, None)
++            }
++            _ => return Ok(None),
++        };
++        let lanes = self.lanes(coord, 0, memo)?;
++        let [lx, ly] = lanes.as_slice() else {
++            return Ok(None);
++        };
++        let mut pixel_sampler_bit = 0u64;
++        let check_axis = |lane: &CoordLane, expected: u8, d: i32| -> Option<(u32, u64)> {
++            let (lo, hi, px_bit) = match *lane {
++                CoordLane::NormPixel { axis, lo, hi } if axis == expected => (lo, hi, 0),
++                CoordLane::PairScaledPixel {
++                    axis,
++                    lo,
++                    hi,
++                    sampler_slot,
++                } if axis == expected && bound_slot == Some(sampler_slot) => {
++                    (lo, hi, 1u64 << sampler_slot)
++                }
++                _ => return None,
++            };
++            let min_off = lo + d as f32;
++            let max_off = hi + d as f32;
++            if !min_off.is_finite() || !max_off.is_finite() {
++                return None;
++            }
++            // Linear filtering at `px + 0.5 + off` accesses `floor(px + off)` .. `floor(px + off) + 1`,
++            // plus `+-1` texel for 2x2 quad helper invocations and `0.01` slack for `1/N * N` rounding.
++            let min_delta = (min_off - 0.01).floor() - 1.0;
++            let max_delta = (max_off + 0.01).floor() + 2.0;
++            let r_f = (-min_delta).max(max_delta).max(2.0);
++            if r_f > MAX_BOUNDED_RADIUS as f32 {
++                return None;
++            }
++            Some((r_f as u32, px_bit))
++        };
++        let Some((rx, px_x)) = check_axis(lx, 0, off[0]) else {
++            return Ok(None);
++        };
++        let Some((ry, px_y)) = check_axis(ly, 1, off[1]) else {
++            return Ok(None);
++        };
++        pixel_sampler_bit |= px_x | px_y;
++        Ok(Some(SampleBound {
++            radius: [rx, ry],
++            level_zero,
++            sampler_bit,
++            pixel_sampler_bit,
++        }))
++    }
++
++    fn width(&self, v: Value) -> BResult<usize> {
++        Ok(match self.m.types().get(self.m.value(v)?.ty)? {
++            Type::Vector { len, .. } => usize::from(*len),
++            _ => 1,
++        })
++    }
++
++    fn const_lanes(&self, v: Value, c: crate::spirv::ids::ConstId) -> BResult<Vec<CoordLane>> {
++        let m = self.m;
++        let base = self.base_trace();
++        let width = self.width(v)?;
++        let other = vec![CoordLane::Other; width];
++        let ty = m.types().get(m.value(v)?.ty)?;
++        let elem_ty = match ty {
++            Type::Vector { elem, .. } => m.types().get(*elem)?,
++            _ => ty,
++        };
++        let scalar_lane = |bits: u64| -> CoordLane {
++            match elem_ty {
++                Type::Float { width: 32 } => {
++                    let f = f32::from_bits(bits as u32);
++                    if f.is_finite() {
++                        CoordLane::FloatConst(f)
++                    } else {
++                        CoordLane::Other
++                    }
++                }
++                Type::Int { width, signed } if *width >= 16 && *width <= 64 => {
++                    let val = match (*width, *signed) {
++                        (16, true) => i32::from(bits as u16 as i16),
++                        (16, false) => i32::from(bits as u16),
++                        (32, true) => bits as u32 as i32,
++                        (32, false) => i32::try_from(bits as u32).unwrap_or(i32::MAX),
++                        (64, true) => i32::try_from(bits as i64).unwrap_or(i32::MAX),
++                        (64, false) => i32::try_from(bits).unwrap_or(i32::MAX),
++                        _ => return CoordLane::Other,
++                    };
++                    if val.abs() <= MAX_CONST_OFFSET {
++                        CoordLane::IntConst(val)
++                    } else {
++                        CoordLane::Other
++                    }
++                }
++                _ => CoordLane::Other,
++            }
++        };
++        let _ = base;
++        Ok(match &m.consts().get(c)?.kind {
++            ConstKind::Plain(Constant::Null { .. }) => vec![scalar_lane(0); width],
++            ConstKind::Plain(Constant::Scalar { bits, .. }) => vec![scalar_lane(bits.0)],
++            ConstKind::Plain(Constant::Composite { parts, .. }) if parts.len() == width => {
++                let mut lanes = Vec::with_capacity(width);
++                for part in parts.iter() {
++                    lanes.push(match m.consts().scalar_bits(*part) {
++                        Some(bits) => scalar_lane(bits.0),
++                        None => CoordLane::Other,
++                    });
++                }
++                lanes
++            }
++            _ => other,
++        })
++    }
++
++    fn lanes(&self, v: Value, depth: u32, memo: &mut CoordMemo) -> BResult<Vec<CoordLane>> {
++        if let Some(known) = memo.get(&(self.slot, v)) {
++            return Ok(known.clone());
++        }
++        let width = self.width(v)?;
++        let other = vec![CoordLane::Other; width];
++        if depth > BOUNDED_STEPS {
++            return Ok(other);
++        }
++        let lanes = match self.m.value(v)?.origin {
++            ValueOrigin::Const(c) => self.const_lanes(v, c)?,
++            ValueOrigin::Inst(_) => match self.def(v) {
++                Some(inst) => self.inst_lanes(v, inst, width, depth, memo)?,
++                None => other,
++            },
++            _ => other,
++        };
++        let lanes = if lanes.len() == width {
++            lanes
++        } else {
++            vec![CoordLane::Other; width]
++        };
++        memo.insert((self.slot, v), lanes.clone());
++        Ok(lanes)
++    }
++
++    fn inst_lanes(
++        &self,
++        _v: Value,
++        inst: &Inst,
++        width: usize,
++        depth: u32,
++        memo: &mut CoordMemo,
++    ) -> BResult<Vec<CoordLane>> {
++        let other = vec![CoordLane::Other; width];
++        let next = depth + 1;
++        let base = self.base_trace();
++        Ok(match inst {
++            Inst::Load { ptr, .. } => {
++                if self.frag_coord.contains(ptr) {
++                    vec![
++                        CoordLane::FloatPixel {
++                            axis: 0,
++                            lo: 0.0,
++                            hi: 0.0,
++                        },
++                        CoordLane::FloatPixel {
++                            axis: 1,
++                            lo: 0.0,
++                            hi: 0.0,
++                        },
++                        CoordLane::Other,
++                        CoordLane::Other,
++                    ]
++                } else if let Some(Inst::AccessChain {
++                    base: b,
++                    indices,
++                    ..
++                }) = self.def(*ptr)
++                {
++                    if self.frag_coord.contains(b) && indices.len() == 1 {
++                        if let ValueOrigin::Const(c) = self.m.value(indices[0])?.origin {
++                            vec![match self.m.consts().scalar_bits(c) {
++                                Some(bits) if bits.0 == 0 => CoordLane::FloatPixel {
++                                    axis: 0,
++                                    lo: 0.0,
++                                    hi: 0.0,
++                                },
++                                Some(bits) if bits.0 == 1 => CoordLane::FloatPixel {
++                                    axis: 1,
++                                    lo: 0.0,
++                                    hi: 0.0,
++                                },
++                                _ => CoordLane::Other,
++                            }]
++                        } else {
++                            other
++                        }
++                    } else {
++                        other
++                    }
++                } else {
++                    other
++                }
++            }
++            Inst::Unary {
++                op: UnOp::CopyObject,
++                a,
++            } => self.lanes(*a, next, memo)?,
++            Inst::Unary {
++                op: UnOp::FNegate,
++                a,
++            } => self
++                .lanes(*a, next, memo)?
++                .into_iter()
++                .map(|l| match l {
++                    CoordLane::FloatConst(c) => CoordLane::FloatConst(-c),
++                    CoordLane::NormDelta { axis, lo, hi } => CoordLane::NormDelta {
++                        axis,
++                        lo: -hi,
++                        hi: -lo,
++                    },
++                    _ => CoordLane::Other,
++                })
++                .collect(),
++            Inst::Unary {
++                op: UnOp::SNegate,
++                a,
++            } => self
++                .lanes(*a, next, memo)?
++                .into_iter()
++                .map(|l| match l {
++                    CoordLane::IntConst(c) if c.abs() <= MAX_CONST_OFFSET => {
++                        CoordLane::IntConst(-c)
++                    }
++                    _ => CoordLane::Other,
++                })
++                .collect(),
++            Inst::ImageQuery {
++                query: ImageQuery::SizeLod(level),
++                image,
++            } if width == 2
++                && self.slot_image(*image)
++                && base.level_zero(*level)?
++                && self.flat_2d_image_ty(*image)? =>
++            {
++                vec![CoordLane::ImgSize(0), CoordLane::ImgSize(1)]
++            }
++            Inst::CompositeExtract { composite, indices } if indices.len() == 1 => {
++                let lanes = self.lanes(*composite, next, memo)?;
++                vec![lanes
++                    .get(indices[0] as usize)
++                    .copied()
++                    .unwrap_or(CoordLane::Other)]
++            }
++            Inst::VectorShuffle { a, b, components } => {
++                let mut both = self.lanes(*a, next, memo)?;
++                both.extend(self.lanes(*b, next, memo)?);
++                components
++                    .iter()
++                    .map(|&c| both.get(c as usize).copied().unwrap_or(CoordLane::Other))
++                    .collect()
++            }
++            Inst::CompositeConstruct { parts } => {
++                let mut lanes = Vec::with_capacity(width);
++                for part in parts.iter() {
++                    lanes.extend(self.lanes(*part, next, memo)?);
++                }
++                lanes
++            }
++            Inst::Convert {
++                op: ConvOp::ConvertUToF,
++                a,
++                ..
++            } => self
++                .lanes(*a, next, memo)?
++                .into_iter()
++                .map(|l| match l {
++                    CoordLane::ImgSize(axis) => CoordLane::ImgSize(axis),
++                    CoordLane::IntConst(c) if (0..=MAX_CONST_OFFSET).contains(&c) => {
++                        CoordLane::FloatConst(c as f32)
++                    }
++                    _ => CoordLane::Other,
++                })
++                .collect(),
++            Inst::Convert {
++                op: ConvOp::ConvertSToF,
++                a,
++                ..
++            } => self
++                .lanes(*a, next, memo)?
++                .into_iter()
++                .map(|l| match l {
++                    CoordLane::IntConst(c) => CoordLane::FloatConst(c as f32),
++                    _ => CoordLane::Other,
++                })
++                .collect(),
++            Inst::Convert {
++                op: ConvOp::UConvert | ConvOp::SConvert | ConvOp::Bitcast,
++                a,
++                ..
++            } if base.wide_int(*a)? && self.width(*a)? == width => self.lanes(*a, next, memo)?,
++            Inst::Convert {
++                op: ConvOp::ConvertFToU | ConvOp::ConvertFToS,
++                a,
++                ..
++            } => {
++                let signed = matches!(inst, Inst::Convert { op: ConvOp::ConvertFToS, .. });
++                let inner = match self.def(*a) {
++                    Some(Inst::Glsl {
++                        op: GlslOp::NClamp,
++                        args,
++                        ..
++                    }) => match args.as_ref() {
++                        [x, lo, hi]
++                            if (base.all_zero(*lo)? || (signed && base.at_least_bound(*lo).ok() == Some(false)))
++                                && base.at_least_bound(*hi)? =>
++                        {
++                            // For signed NClamp allow negative bound `<= -FRAMEBUFFER_BOUND` too.
++                            let neg_ok = if signed {
++                                self.at_most_neg_bound(*lo)? || base.all_zero(*lo)?
++                            } else {
++                                base.all_zero(*lo)?
++                            };
++                            neg_ok.then_some(*x)
++                        }
++                        _ => None,
++                    },
++                    _ => None,
++                };
++                if let Some(x) = inner {
++                    self.lanes(x, next, memo)?
++                        .into_iter()
++                        .map(|l| match l {
++                            CoordLane::FloatPixel { axis, lo, hi } => {
++                                let ilo = (0.5 + lo).floor();
++                                let ihi = (0.5 + hi).floor();
++                                if ilo.is_finite()
++                                    && ihi.is_finite()
++                                    && ilo >= -(MAX_BOUNDED_RADIUS as f32)
++                                    && ihi <= MAX_BOUNDED_RADIUS as f32
++                                {
++                                    CoordLane::IntPixel {
++                                        axis,
++                                        lo: ilo as i32,
++                                        hi: ihi as i32,
++                                    }
++                                } else {
++                                    CoordLane::Other
++                                }
++                            }
++                            _ => CoordLane::Other,
++                        })
++                        .collect()
++                } else {
++                    other
++                }
++            }
++            Inst::Select { cond, t, f } => {
++                if base.never_at_a_pixel(*cond, next.min(MOST_STEPS), &mut HashMap::new())? {
++                    return Ok(self.lanes(*f, next, memo)?);
++                }
++                let tl = self.lanes(*t, next, memo)?;
++                let fl = self.lanes(*f, next, memo)?;
++                let sampler = self.sampler_pixel_cond(*cond)?;
++                tl.into_iter()
++                    .zip(fl)
++                    .map(|pair| match (pair, sampler) {
++                        ((CoordLane::InvSize(axis), CoordLane::FloatConst(c)), Some(s))
++                            if (c - 1.0).abs() <= f32::EPSILON =>
++                        {
++                            CoordLane::PairFactor {
++                                axis,
++                                sampler_slot: s,
++                            }
++                        }
++                        (
++                            (
++                                CoordLane::FloatPixel {
++                                    axis: a1,
++                                    lo: lo1,
++                                    hi: hi1,
++                                },
++                                CoordLane::FloatPixel {
++                                    axis: a2,
++                                    lo: lo2,
++                                    hi: hi2,
++                                },
++                            ),
++                            _,
++                        ) if a1 == a2 => CoordLane::FloatPixel {
++                            axis: a1,
++                            lo: lo1.min(lo2),
++                            hi: hi1.max(hi2),
++                        },
++                        (
++                            (
++                                CoordLane::IntPixel {
++                                    axis: a1,
++                                    lo: lo1,
++                                    hi: hi1,
++                                },
++                                CoordLane::IntPixel {
++                                    axis: a2,
++                                    lo: lo2,
++                                    hi: hi2,
++                                },
++                            ),
++                            _,
++                        ) if a1 == a2 => CoordLane::IntPixel {
++                            axis: a1,
++                            lo: lo1.min(lo2),
++                            hi: hi1.max(hi2),
++                        },
++                        (
++                            (
++                                CoordLane::NormPixel {
++                                    axis: a1,
++                                    lo: lo1,
++                                    hi: hi1,
++                                },
++                                CoordLane::NormPixel {
++                                    axis: a2,
++                                    lo: lo2,
++                                    hi: hi2,
++                                },
++                            ),
++                            _,
++                        ) if a1 == a2 => CoordLane::NormPixel {
++                            axis: a1,
++                            lo: lo1.min(lo2),
++                            hi: hi1.max(hi2),
++                        },
++                        (
++                            (
++                                CoordLane::PairScaledPixel {
++                                    axis: a1,
++                                    lo: lo1,
++                                    hi: hi1,
++                                    sampler_slot: s1,
++                                },
++                                CoordLane::PairScaledPixel {
++                                    axis: a2,
++                                    lo: lo2,
++                                    hi: hi2,
++                                    sampler_slot: s2,
++                                },
++                            ),
++                            _,
++                        ) if a1 == a2 && s1 == s2 => CoordLane::PairScaledPixel {
++                            axis: a1,
++                            lo: lo1.min(lo2),
++                            hi: hi1.max(hi2),
++                            sampler_slot: s1,
++                        },
++                        _ => CoordLane::Other,
++                    })
++                    .collect()
++            }
++            Inst::Glsl { op, args, .. } => self.glsl_lanes(*op, args, width, next, memo)?,
++            Inst::Binary { op, a, b, .. } => self.binary_lanes(*op, *a, *b, width, next, memo)?,
++            _ => other,
++        })
++    }
++
++    fn at_most_neg_bound(&self, v: Value) -> BResult<bool> {
++        let m = self.m;
++        if !self.base_trace().is_f32(v)? {
++            return Ok(false);
++        }
++        let ValueOrigin::Const(c) = m.value(v)?.origin else {
++            return Ok(false);
++        };
++        let ok = |bits: u64| {
++            u32::try_from(bits).is_ok_and(|bits| f32::from_bits(bits) <= -FRAMEBUFFER_BOUND)
++        };
++        Ok(match &m.consts().get(c)?.kind {
++            ConstKind::Plain(Constant::Scalar { bits, .. }) => ok(bits.0),
++            ConstKind::Plain(Constant::Composite { parts, .. }) => parts
++                .iter()
++                .all(|part| m.consts().scalar_bits(*part).is_some_and(|b| ok(b.0))),
++            _ => false,
++        })
++    }
++
++    fn glsl_lanes(
++        &self,
++        op: GlslOp,
++        args: &[Value],
++        width: usize,
++        next: u32,
++        memo: &mut CoordMemo,
++    ) -> BResult<Vec<CoordLane>> {
++        let other = vec![CoordLane::Other; width];
++        Ok(match (op, args) {
++            (GlslOp::Floor | GlslOp::Ceil | GlslOp::Round | GlslOp::RoundEven, [a]) => self
++                .lanes(*a, next, memo)?
++                .into_iter()
++                .map(|l| match l {
++                    CoordLane::FloatPixel { axis, lo, hi } => match op {
++                        GlslOp::Floor => CoordLane::FloatPixel {
++                            axis,
++                            lo: (0.5 + lo).floor() - 0.5,
++                            hi: (0.5 + hi).floor() - 0.5,
++                        },
++                        GlslOp::Ceil => CoordLane::FloatPixel {
++                            axis,
++                            lo: (0.5 + lo).ceil() - 0.5,
++                            hi: (0.5 + hi).ceil() - 0.5,
++                        },
++                        _ => CoordLane::FloatPixel {
++                            axis,
++                            lo: (0.5 + lo).floor() - 0.5,
++                            hi: (0.5 + hi).ceil() - 0.5,
++                        },
++                    },
++                    _ => CoordLane::Other,
++                })
++                .collect(),
++            (GlslOp::UMin | GlslOp::SMin, [a, b]) => {
++                let la = self.lanes(*a, next, memo)?;
++                let lb = self.lanes(*b, next, memo)?;
++                la.into_iter()
++                    .zip(lb)
++                    .map(|pair| match pair {
++                        (CoordLane::IntPixel { axis: a1, lo, hi }, CoordLane::ImgSizeMinusOne(a2))
++                        | (CoordLane::ImgSizeMinusOne(a2), CoordLane::IntPixel { axis: a1, lo, hi })
++                            if a1 == a2 =>
++                        {
++                            CoordLane::IntPixel { axis: a1, lo, hi }
++                        }
++                        _ => CoordLane::Other,
++                    })
++                    .collect()
++            }
++            (GlslOp::UMax | GlslOp::SMax, [a, b]) => {
++                let la = self.lanes(*a, next, memo)?;
++                let lb = self.lanes(*b, next, memo)?;
++                la.into_iter()
++                    .zip(lb)
++                    .map(|pair| match pair {
++                        (CoordLane::IntPixel { axis, lo, hi }, CoordLane::IntConst(0))
++                        | (CoordLane::IntConst(0), CoordLane::IntPixel { axis, lo, hi }) => {
++                            CoordLane::IntPixel { axis, lo, hi }
++                        }
++                        _ => CoordLane::Other,
++                    })
++                    .collect()
++            }
++            (GlslOp::UClamp | GlslOp::SClamp, [x, lo, hi]) => {
++                let lx = self.lanes(*x, next, memo)?;
++                let llo = self.lanes(*lo, next, memo)?;
++                let lhi = self.lanes(*hi, next, memo)?;
++                lx.into_iter()
++                    .zip(llo)
++                    .zip(lhi)
++                    .map(|((x, lo), hi)| match (x, lo, hi) {
++                        (
++                            CoordLane::IntPixel { axis: a1, lo, hi },
++                            CoordLane::IntConst(0),
++                            CoordLane::ImgSizeMinusOne(a2),
++                        ) if a1 == a2 => CoordLane::IntPixel { axis: a1, lo, hi },
++                        _ => CoordLane::Other,
++                    })
++                    .collect()
++            }
++            (GlslOp::FMax | GlslOp::NMax, [a, b]) => {
++                let la = self.lanes(*a, next, memo)?;
++                let lb = self.lanes(*b, next, memo)?;
++                la.into_iter()
++                    .zip(lb)
++                    .map(|pair| match pair {
++                        (p, b) if is_valid_uv_lo(b, axis_of_norm(p)) => p,
++                        (b, p) if is_valid_uv_lo(b, axis_of_norm(p)) => p,
++                        (CoordLane::FloatPixel { axis, lo, hi }, CoordLane::FloatConst(c))
++                        | (CoordLane::FloatConst(c), CoordLane::FloatPixel { axis, lo, hi })
++                            if (0.0..=0.5).contains(&c) =>
++                        {
++                            CoordLane::FloatPixel { axis, lo, hi }
++                        }
++                        _ => CoordLane::Other,
++                    })
++                    .collect()
++            }
++            (GlslOp::FMin | GlslOp::NMin, [a, b]) => {
++                let la = self.lanes(*a, next, memo)?;
++                let lb = self.lanes(*b, next, memo)?;
++                la.into_iter()
++                    .zip(lb)
++                    .map(|pair| match pair {
++                        (p, b) if is_valid_uv_hi(b, axis_of_norm(p)) => p,
++                        (b, p) if is_valid_uv_hi(b, axis_of_norm(p)) => p,
++                        (CoordLane::FloatPixel { axis: a1, lo, hi }, b)
++                        | (b, CoordLane::FloatPixel { axis: a1, lo, hi })
++                            if is_valid_px_hi(b, a1) =>
++                        {
++                            CoordLane::FloatPixel { axis: a1, lo, hi }
++                        }
++                        _ => CoordLane::Other,
++                    })
++                    .collect()
++            }
++            (GlslOp::FClamp | GlslOp::NClamp, [x, lo, hi]) => {
++                let lx = self.lanes(*x, next, memo)?;
++                let llo = self.lanes(*lo, next, memo)?;
++                let lhi = self.lanes(*hi, next, memo)?;
++                lx.into_iter()
++                    .zip(llo)
++                    .zip(lhi)
++                    .map(|((x, lo), hi)| {
++                        if let Some(axis) = axis_of_norm(x) {
++                            if is_valid_uv_lo(lo, Some(axis)) && is_valid_uv_hi(hi, Some(axis)) {
++                                return x;
++                            }
++                        }
++                        if let CoordLane::FloatPixel { axis, .. } = x {
++                            if matches!(lo, CoordLane::FloatConst(c) if (0.0..=0.5).contains(&c))
++                                && is_valid_px_hi(hi, axis)
++                            {
++                                return x;
++                            }
++                        }
++                        CoordLane::Other
++                    })
++                    .collect()
++            }
++            (GlslOp::Fma, [a, b, c]) => {
++                let prod = self.mul_lanes(&self.lanes(*a, next, memo)?, &self.lanes(*b, next, memo)?);
++                self.add_lanes(&prod, &self.lanes(*c, next, memo)?)
++            }
++            _ => other,
++        })
++    }
++
++    fn binary_lanes(
++        &self,
++        op: BinOp,
++        a: Value,
++        b: Value,
++        width: usize,
++        next: u32,
++        memo: &mut CoordMemo,
++    ) -> BResult<Vec<CoordLane>> {
++        let la = self.lanes(a, next, memo)?;
++        let lb = self.lanes(b, next, memo)?;
++        Ok(match op {
++            BinOp::IAdd => la
++                .into_iter()
++                .zip(lb)
++                .map(|pair| match pair {
++                    (CoordLane::IntPixel { axis, lo, hi }, CoordLane::IntConst(k))
++                    | (CoordLane::IntConst(k), CoordLane::IntPixel { axis, lo, hi }) => {
++                        match (lo.checked_add(k), hi.checked_add(k)) {
++                            (Some(lo), Some(hi))
++                                if lo >= -(MAX_CONST_OFFSET) && hi <= MAX_CONST_OFFSET =>
++                            {
++                                CoordLane::IntPixel { axis, lo, hi }
++                            }
++                            _ => CoordLane::Other,
++                        }
++                    }
++                    (CoordLane::IntConst(x), CoordLane::IntConst(y)) => match x.checked_add(y) {
++                        Some(z) if z.abs() <= MAX_CONST_OFFSET => CoordLane::IntConst(z),
++                        _ => CoordLane::Other,
++                    },
++                    _ => CoordLane::Other,
++                })
++                .collect(),
++            BinOp::ISub => la
++                .into_iter()
++                .zip(lb)
++                .map(|pair| match pair {
++                    (CoordLane::IntPixel { axis, lo, hi }, CoordLane::IntConst(k)) => {
++                        match (lo.checked_sub(k), hi.checked_sub(k)) {
++                            (Some(lo), Some(hi))
++                                if lo >= -(MAX_CONST_OFFSET) && hi <= MAX_CONST_OFFSET =>
++                            {
++                                CoordLane::IntPixel { axis, lo, hi }
++                            }
++                            _ => CoordLane::Other,
++                        }
++                    }
++                    (CoordLane::ImgSize(axis), CoordLane::IntConst(1)) => {
++                        CoordLane::ImgSizeMinusOne(axis)
++                    }
++                    _ => CoordLane::Other,
++                })
++                .collect(),
++            BinOp::FAdd => self.add_lanes(&la, &lb),
++            BinOp::FSub => self.sub_lanes(&la, &lb),
++            BinOp::FMul => self.mul_lanes(&la, &lb),
++            BinOp::VectorTimesScalar => {
++                let s = lb.first().copied().unwrap_or(CoordLane::Other);
++                let splat = vec![s; la.len()];
++                self.mul_lanes(&la, &splat)
++            }
++            BinOp::FDiv => la
++                .into_iter()
++                .zip(lb)
++                .map(|pair| match pair {
++                    (CoordLane::FloatPixel { axis: a1, lo, hi }, CoordLane::ImgSize(a2))
++                        if a1 == a2 =>
++                    {
++                        CoordLane::NormPixel { axis: a1, lo, hi }
++                    }
++                    (CoordLane::FloatConst(c), CoordLane::ImgSize(axis)) => {
++                        if (c - 1.0).abs() <= f32::EPSILON {
++                            CoordLane::InvSize(axis)
++                        } else if c.is_finite() {
++                            CoordLane::NormDelta { axis, lo: c, hi: c }
++                        } else {
++                            CoordLane::Other
++                        }
++                    }
++                    _ => CoordLane::Other,
++                })
++                .collect(),
++            _ => vec![CoordLane::Other; width],
++        })
++    }
++
++    fn add_lanes(&self, la: &[CoordLane], lb: &[CoordLane]) -> Vec<CoordLane> {
++        la.iter()
++            .zip(lb)
++            .map(|(&x, &y)| match (x, y) {
++                (CoordLane::FloatPixel { axis, lo, hi }, CoordLane::FloatConst(c))
++                | (CoordLane::FloatConst(c), CoordLane::FloatPixel { axis, lo, hi })
++                    if (lo + c).is_finite() && (hi + c).is_finite() =>
++                {
++                    CoordLane::FloatPixel {
++                        axis,
++                        lo: lo + c,
++                        hi: hi + c,
++                    }
++                }
++                (
++                    CoordLane::NormPixel { axis: a1, lo, hi },
++                    CoordLane::NormDelta {
++                        axis: a2,
++                        lo: dlo,
++                        hi: dhi,
++                    },
++                )
++                | (
++                    CoordLane::NormDelta {
++                        axis: a2,
++                        lo: dlo,
++                        hi: dhi,
++                    },
++                    CoordLane::NormPixel { axis: a1, lo, hi },
++                ) if a1 == a2 => CoordLane::NormPixel {
++                    axis: a1,
++                    lo: lo + dlo,
++                    hi: hi + dhi,
++                },
++                (CoordLane::FloatConst(x), CoordLane::FloatConst(y)) => {
++                    CoordLane::FloatConst(x + y)
++                }
++                _ => CoordLane::Other,
++            })
++            .collect()
++    }
++
++    fn sub_lanes(&self, la: &[CoordLane], lb: &[CoordLane]) -> Vec<CoordLane> {
++        la.iter()
++            .zip(lb)
++            .map(|(&x, &y)| match (x, y) {
++                (CoordLane::FloatPixel { axis, lo, hi }, CoordLane::FloatConst(c))
++                    if (lo - c).is_finite() && (hi - c).is_finite() =>
++                {
++                    CoordLane::FloatPixel {
++                        axis,
++                        lo: lo - c,
++                        hi: hi - c,
++                    }
++                }
++                (
++                    CoordLane::NormPixel { axis: a1, lo, hi },
++                    CoordLane::NormDelta {
++                        axis: a2,
++                        lo: dlo,
++                        hi: dhi,
++                    },
++                ) if a1 == a2 => CoordLane::NormPixel {
++                    axis: a1,
++                    lo: lo - dhi,
++                    hi: hi - dlo,
++                },
++                (CoordLane::FloatConst(c), CoordLane::NormDelta { axis, lo, hi })
++                    if (c - 1.0).abs() <= f32::EPSILON && lo >= 0.0 && hi <= 0.5 =>
++                {
++                    CoordLane::OneMinusNormDelta { axis, lo, hi }
++                }
++                (CoordLane::FloatConst(c), CoordLane::InvSize(axis))
++                    if (c - 1.0).abs() <= f32::EPSILON =>
++                {
++                    CoordLane::OneMinusNormDelta {
++                        axis,
++                        lo: 1.0,
++                        hi: 1.0,
++                    }
++                }
++                (CoordLane::ImgSize(axis), CoordLane::FloatConst(c))
++                    if (0.0..=1.0).contains(&c) =>
++                {
++                    CoordLane::ImgSizeMinusOne(axis)
++                }
++                _ => CoordLane::Other,
++            })
++            .collect()
++    }
++
++    fn mul_lanes(&self, la: &[CoordLane], lb: &[CoordLane]) -> Vec<CoordLane> {
++        la.iter()
++            .zip(lb)
++            .map(|(&x, &y)| match (x, y) {
++                (CoordLane::FloatPixel { axis: a1, lo, hi }, CoordLane::InvSize(a2))
++                | (CoordLane::InvSize(a2), CoordLane::FloatPixel { axis: a1, lo, hi })
++                    if a1 == a2 =>
++                {
++                    CoordLane::NormPixel { axis: a1, lo, hi }
++                }
++                (
++                    CoordLane::FloatPixel { axis: a1, lo, hi },
++                    CoordLane::PairFactor {
++                        axis: a2,
++                        sampler_slot,
++                    },
++                )
++                | (
++                    CoordLane::PairFactor {
++                        axis: a2,
++                        sampler_slot,
++                    },
++                    CoordLane::FloatPixel { axis: a1, lo, hi },
++                ) if a1 == a2 => CoordLane::PairScaledPixel {
++                    axis: a1,
++                    lo,
++                    hi,
++                    sampler_slot,
++                },
++                (CoordLane::FloatConst(c), CoordLane::InvSize(axis))
++                | (CoordLane::InvSize(axis), CoordLane::FloatConst(c)) => {
++                    CoordLane::NormDelta { axis, lo: c, hi: c }
++                }
++                (
++                    CoordLane::NormDelta {
++                        axis: a1,
++                        lo,
++                        hi,
++                    },
++                    CoordLane::FloatConst(c),
++                )
++                | (
++                    CoordLane::FloatConst(c),
++                    CoordLane::NormDelta {
++                        axis: a1,
++                        lo,
++                        hi,
++                    },
++                ) if (lo * c).is_finite() && (hi * c).is_finite() => {
++                    let (a, b) = (lo * c, hi * c);
++                    CoordLane::NormDelta {
++                        axis: a1,
++                        lo: a.min(b),
++                        hi: a.max(b),
++                    }
++                }
++                (CoordLane::FloatPixel { axis, lo, hi }, CoordLane::FloatConst(c))
++                | (CoordLane::FloatConst(c), CoordLane::FloatPixel { axis, lo, hi })
++                    if (c - 1.0).abs() <= f32::EPSILON =>
++                {
++                    CoordLane::FloatPixel { axis, lo, hi }
++                }
++                _ => CoordLane::Other,
++            })
++            .collect()
++    }
++}
++
++fn is_repeating_mode(mode: SamplerAddressMode) -> bool {
++    matches!(
++        mode,
++        SamplerAddressMode::Repeat | SamplerAddressMode::MirrorRepeat
++    )
++}
++
++fn axis_of_norm(lane: CoordLane) -> Option<u8> {
++    match lane {
++        CoordLane::NormPixel { axis, .. } | CoordLane::PairScaledPixel { axis, .. } => Some(axis),
++        _ => None,
++    }
++}
++
++fn is_valid_uv_lo(lane: CoordLane, expected_axis: Option<u8>) -> bool {
++    let Some(expected) = expected_axis else {
++        return false;
++    };
++    match lane {
++        CoordLane::FloatConst(c) => (c - 0.0).abs() <= f32::EPSILON,
++        CoordLane::NormDelta { axis, lo, hi } => axis == expected && lo >= 0.0 && hi <= 0.5,
++        _ => false,
++    }
++}
++
++fn is_valid_uv_hi(lane: CoordLane, expected_axis: Option<u8>) -> bool {
++    let Some(expected) = expected_axis else {
++        return false;
++    };
++    match lane {
++        CoordLane::FloatConst(c) => (c - 1.0).abs() <= f32::EPSILON,
++        CoordLane::OneMinusNormDelta { axis, lo, hi } => {
++            axis == expected && lo >= 0.0 && hi <= 1.0
++        }
++        _ => false,
++    }
++}
++
++fn is_valid_px_hi(lane: CoordLane, expected_axis: u8) -> bool {
++    matches!(
++        lane,
++        CoordLane::ImgSize(a) | CoordLane::ImgSizeMinusOne(a) if a == expected_axis
++    )
++}
+diff --git a/crates/metal2vulkan/src/spirv/requirements/own_pixel/tests.rs b/crates/metal2vulkan/src/spirv/requirements/own_pixel/tests.rs
+index 9b3c706a8ccfb2131087cc2da7afaef20544176e..9a93804d7b95b6cfb54f8a091a4a8820b21060c4 100644
+--- a/crates/metal2vulkan/src/spirv/requirements/own_pixel/tests.rs
++++ b/crates/metal2vulkan/src/spirv/requirements/own_pixel/tests.rs
+@@ -1,12 +1,15 @@
+ //! [`own_pixel_textures`] on hand-built fragment modules: the own-pixel forms, and look-alikes
+ //! that differ from one of them in one step.
+ 
+-use super::own_pixel_textures;
++use super::{own_pixel_textures, stage_pixel_reads, StagePixelReads};
+ use crate::budget::{Budget, Meter};
+-use crate::pipeline::interface::{PlacedField, PushLoc};
++use crate::metal::sampler::SamplerWord;
++use crate::metal::SamplerAddressMode;
++use crate::pipeline::interface::{BoundedPixelRead, PlacedField, PushLoc};
+ use crate::pipeline::sym::{
+-    HandleClass, ImageAccess, ImageDim, ImageHandleClass, PushField, ResourceKind, ResourceSlot,
+-    SampledType, SlotClass, SlotRef, Stage, StorageFormatClass,
++    CombinedSampler, HandleClass, ImageAccess, ImageDim, ImageHandleClass, PushField,
++    ResourceKind, ResourceSlot, SampledType, SamplerRef, SlotClass, SlotRef, Stage,
++    StorageFormatClass,
+ };
+ use crate::spirv::builder::constructs::ArmEnd;
+ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+@@ -408,3 +411,407 @@ fn under_the_identity_domains_a_slots_element_is_its_binding() {
+         assert_eq!(slots, want, "{how:?} {placed:?}");
+     }
+ }
++
++#[derive(Clone, Copy, Debug)]
++enum BoundedCase {
++    OffsetFetch,
++    ExplicitSampleNormConstexpr,
++    ImplicitSampleNormRuntimeSampler,
++    PairScaledMatchingSampler,
++    PairScaledMismatchedSampler,
++    RepeatConstexprRejected,
++    ScaledCoordRejected,
++    WrongSlotSizeRejected,
++    SafeUvClampAccepted,
++    ArbitraryUvClampRejected,
++    TooLargeOffsetRejected,
++}
++
++fn bounded_module(case: BoundedCase) -> TypedModule {
++    const BASE_WORDS: u64 = 34901797601036873;
++    const CLAMP_WORDS: [u64; 2] = [(BASE_WORDS & !0x1ff) | 1 | (1 << 3) | (1 << 6), 0];
++    const REPEAT_WORDS: [u64; 2] = [(BASE_WORDS & !0x1ff) | 2 | (2 << 3) | (2 << 6), 0];
++    assert_eq!(
++        SamplerRef::Constexpr(CLAMP_WORDS).constexpr_address_modes(),
++        Some([SamplerAddressMode::ClampToEdge; 3])
++    );
++    assert_eq!(
++        SamplerRef::Constexpr(REPEAT_WORDS).constexpr_address_modes(),
++        Some([SamplerAddressMode::Repeat; 3])
++    );
++
++    let mut b = ModuleBuilder::new();
++    let u32_ = b
++        .ty(Type::Int {
++            width: 32,
++            signed: false,
++        })
++        .expect("uint");
++    let i32_ = b
++        .ty(Type::Int {
++            width: 32,
++            signed: true,
++        })
++        .expect("int");
++    let f32_ = b.ty(Type::Float { width: 32 }).expect("float");
++    let vec2 = b.ty(Type::Vector { elem: f32_, len: 2 }).expect("vec2");
++    let vec4 = b.ty(Type::Vector { elem: f32_, len: 4 }).expect("vec4");
++    let uvec2 = b.ty(Type::Vector { elem: u32_, len: 2 }).expect("uvec2");
++    let ivec2 = b.ty(Type::Vector { elem: i32_, len: 2 }).expect("ivec2");
++    let bool_ = b.ty(Type::Bool).expect("bool");
++    let bvec2 = b.ty(Type::Vector { elem: bool_, len: 2 }).expect("bvec2");
++    let image = b
++        .ty(Type::Image(ImageType {
++            sampled_type: f32_,
++            dim: Dim::D2,
++            depth: false,
++            arrayed: false,
++            multisampled: false,
++            usage: ImageUsage::Sampled,
++            format: crate::spv::ImageFormat::Unknown,
++        }))
++        .expect("image");
++    let images = b
++        .ty(Type::RuntimeArray {
++            elem: image,
++            stride: None,
++        })
++        .expect("images");
++    let sampler_ty = b.ty(Type::Sampler).expect("sampler");
++    let samplers_ty = b
++        .ty(Type::RuntimeArray {
++            elem: sampler_ty,
++            stride: None,
++        })
++        .expect("samplers");
++    let class = ImageHandleClass {
++        dim: ImageDim::D2,
++        arrayed: false,
++        multisampled: false,
++        sampled_type: SampledType::Float,
++        depth_compare: false,
++        access: ImageAccess::Sampled,
++        format: StorageFormatClass::NotStorage,
++    };
++    let array = b
++        .resource(
++            ResourceSlot {
++                stage: Stage::Fragment,
++                kind: ResourceKind::Heap(HandleClass::Image(class)),
++                index: 0,
++            },
++            StorageClass::UniformConstant,
++            images,
++        )
++        .expect("array");
++    let sampler_array = b
++        .resource(
++            ResourceSlot {
++                stage: Stage::Fragment,
++                kind: ResourceKind::Heap(HandleClass::Sampler {
++                    compare: false,
++                    integer: false,
++                }),
++                index: 1,
++            },
++            StorageClass::UniformConstant,
++            samplers_ty,
++        )
++        .expect("sampler array");
++
++    // Push members: 0 = texture 0 id, 1 = texture 1 id, 2 = sampler 2 id, 3 = sampler 5 id, 4 = constexpr.
++    b.push_member(PushField::SlotGuestBase(texture_slot(0)), uvec2, 0)
++        .expect("tex 0");
++    b.push_member(PushField::SlotGuestBase(texture_slot(1)), uvec2, 8)
++        .expect("tex 1");
++    b.push_member(
++        PushField::SlotGuestBase(SlotRef {
++            stage: Stage::Fragment,
++            class: SlotClass::Sampler,
++            index: 2,
++        }),
++        uvec2,
++        16,
++    )
++    .expect("samp 2");
++    b.push_member(
++        PushField::SlotGuestBase(SlotRef {
++            stage: Stage::Fragment,
++            class: SlotClass::Sampler,
++            index: 5,
++        }),
++        uvec2,
++        24,
++    )
++    .expect("samp 5");
++    let ce_ref = match case {
++        BoundedCase::RepeatConstexprRejected => SamplerRef::Constexpr(REPEAT_WORDS),
++        _ => SamplerRef::Constexpr(CLAMP_WORDS),
++    };
++    b.push_member(
++        PushField::ConstexprSampler(CombinedSampler::new(ce_ref, false, false)),
++        u32_,
++        32,
++    )
++    .expect("constexpr");
++    let push = b.push_global().expect("push");
++    let frag_coord = b
++        .builtin(crate::spv::BuiltIn::FragCoord, IoDir::Input, vec4)
++        .expect("FragCoord");
++    let void = b.ty(Type::Void).expect("void");
++    let mut f = b.function(void).expect("main");
++    let array = f.module().global_value(array).expect("array");
++    let sampler_array = f
++        .module()
++        .global_value(sampler_array)
++        .expect("sampler_array");
++    let push = f.module().global_value(push).expect("push");
++    let fc = f.module().global_value(frag_coord).expect("fc");
++    let uzero = scalar(&mut f, u32_, 0);
++    let m0 = scalar(&mut f, u32_, 0);
++    let m1 = scalar(&mut f, u32_, 1);
++    let m2 = scalar(&mut f, u32_, 2);
++    let m3 = scalar(&mut f, u32_, 3);
++    let m4 = scalar(&mut f, u32_, 4);
++
++    let load_push = |f: &mut FunctionBuilder<'_>, m: Value| {
++        let p = f.access_chain(push, &[m]).expect("member");
++        f.load(p, MemAccess::default()).expect("load")
++    };
++    let load_img = |f: &mut FunctionBuilder<'_>, m: Value| {
++        let id = load_push(f, m);
++        let low = f.composite_extract(id, &[0]).expect("low");
++        let p = f.access_chain(array, &[low]).expect("img elem");
++        f.load(p, MemAccess::default()).expect("img")
++    };
++    let load_samp_slot = |f: &mut FunctionBuilder<'_>, m: Value| {
++        let id = load_push(f, m);
++        let low = f.composite_extract(id, &[0]).expect("low");
++        let p = f.access_chain(sampler_array, &[low]).expect("samp elem");
++        (id, f.load(p, MemAccess::default()).expect("samp"))
++    };
++    let load_constexpr_samp = |f: &mut FunctionBuilder<'_>| {
++        let idx = load_push(f, m4);
++        let p = f.access_chain(sampler_array, &[idx]).expect("ce elem");
++        f.load(p, MemAccess::default()).expect("ce samp")
++    };
++
++    let img0 = load_img(&mut f, m0);
++    let img1 = load_img(&mut f, m1);
++    let size0_u = f.query(ImageQuery::SizeLod(uzero), img0).expect("size0");
++    let size0_f = f.convert(ConvOp::ConvertUToF, size0_u, vec2).expect("fsize0");
++    let size1_u = f.query(ImageQuery::SizeLod(uzero), img1).expect("size1");
++    let size1_f = f.convert(ConvOp::ConvertUToF, size1_u, vec2).expect("fsize1");
++    let position = f.load(fc, MemAccess::default()).expect("pos");
++    let xy = f.vector_shuffle(position, position, &[0, 1]).expect("xy");
++
++    let fpair = Types {
++        f32_,
++        float: vec2,
++        u32_,
++        uint: uvec2,
++        lanes: 2,
++    };
++    let zero_f = scalar(&mut f, f32_, 0);
++    let one_f = scalar(&mut f, f32_, u64::from(1.0f32.to_bits()));
++    let ones_f = splat(&mut f, vec2, f32_, &[u64::from(1.0f32.to_bits()); 2]);
++    let zeros_f = splat(&mut f, vec2, f32_, &[0; 2]);
++
++    match case {
++        BoundedCase::OffsetFetch => {
++            let base_i = saturating(&mut f, xy, fpair, METAL);
++            let add_xy = splat(
++                &mut f,
++                ivec2,
++                i32_,
++                &[u64::from((-3i32) as u32), u64::from(2i32 as u32)],
++            );
++            let shifted = f.binary(BinOp::IAdd, base_i, add_xy).expect("iadd");
++            let off_const = splat(
++                &mut f,
++                ivec2,
++                i32_,
++                &[u64::from((-1i32) as u32), u64::from(1i32 as u32)],
++            );
++            let ops = ImageOperands {
++                lod: Some(uzero),
++                const_offset: Some(off_const),
++                ..ImageOperands::default()
++            };
++            f.fetch(img0, shifted, &ops).expect("fetch");
++        }
++        BoundedCase::ExplicitSampleNormConstexpr
++        | BoundedCase::RepeatConstexprRejected => {
++            let off = splat(
++                &mut f,
++                vec2,
++                f32_,
++                &[
++                    u64::from(2.0f32.to_bits()),
++                    u64::from((-4.0f32).to_bits()),
++                ],
++            );
++            let shifted = f.binary(BinOp::FAdd, xy, off).expect("fadd");
++            let uv = f.binary(BinOp::FDiv, shifted, size0_f).expect("div");
++            let samp = load_constexpr_samp(&mut f);
++            let si = f.sampled_image(img0, samp).expect("si");
++            let ops = ImageOperands {
++                lod: Some(zero_f),
++                ..ImageOperands::default()
++            };
++            f.sample(si, uv, None, false, &ops).expect("sample");
++        }
++        BoundedCase::ImplicitSampleNormRuntimeSampler => {
++            let uv = f.binary(BinOp::FDiv, xy, size0_f).expect("div");
++            let (_, samp) = load_samp_slot(&mut f, m3);
++            let si = f.sampled_image(img0, samp).expect("si");
++            f.sample(si, uv, None, false, &ImageOperands::default())
++                .expect("sample");
++        }
++        BoundedCase::PairScaledMatchingSampler
++        | BoundedCase::PairScaledMismatchedSampler => {
++            let (id2, samp2) = load_samp_slot(&mut f, m2);
++            let (_, samp5) = load_samp_slot(&mut f, m3);
++            let word = f.composite_extract(id2, &[1]).expect("word");
++            let px_bit = scalar(&mut f, u32_, u64::from(SamplerWord::PIXEL_COORDINATES));
++            let masked = f.binary(BinOp::BitwiseAnd, word, px_bit).expect("and");
++            let cond = f.binary(BinOp::IEqual, masked, px_bit).expect("eq");
++            let inv = f.binary(BinOp::FDiv, ones_f, size0_f).expect("inv");
++            let cond_v = f
++                .composite_construct(bvec2, &[cond, cond])
++                .expect("condv");
++            let factor = f.select(cond_v, inv, ones_f).expect("factor");
++            let off = splat(&mut f, vec2, f32_, &[u64::from(3.0f32.to_bits()); 2]);
++            let shifted = f.binary(BinOp::FAdd, xy, off).expect("fadd");
++            let uv = f.binary(BinOp::FMul, shifted, factor).expect("mul");
++            let chosen = match case {
++                BoundedCase::PairScaledMatchingSampler => samp2,
++                _ => samp5,
++            };
++            let si = f.sampled_image(img0, chosen).expect("si");
++            let ops = ImageOperands {
++                lod: Some(zero_f),
++                ..ImageOperands::default()
++            };
++            f.sample(si, uv, None, false, &ops).expect("sample");
++        }
++        BoundedCase::ScaledCoordRejected => {
++            let two = splat(&mut f, vec2, f32_, &[u64::from(2.0f32.to_bits()); 2]);
++            let scaled = f.binary(BinOp::FMul, xy, two).expect("mul");
++            let uv = f.binary(BinOp::FDiv, scaled, size0_f).expect("div");
++            let samp = load_constexpr_samp(&mut f);
++            let si = f.sampled_image(img0, samp).expect("si");
++            let ops = ImageOperands {
++                lod: Some(zero_f),
++                ..ImageOperands::default()
++            };
++            f.sample(si, uv, None, false, &ops).expect("sample");
++        }
++        BoundedCase::WrongSlotSizeRejected => {
++            let uv = f.binary(BinOp::FDiv, xy, size1_f).expect("div");
++            let samp = load_constexpr_samp(&mut f);
++            let si = f.sampled_image(img0, samp).expect("si");
++            let ops = ImageOperands {
++                lod: Some(zero_f),
++                ..ImageOperands::default()
++            };
++            f.sample(si, uv, None, false, &ops).expect("sample");
++        }
++        BoundedCase::SafeUvClampAccepted => {
++            let half = splat(&mut f, vec2, f32_, &[u64::from(0.5f32.to_bits()); 2]);
++            let half_px = f.binary(BinOp::FDiv, half, size0_f).expect("half_px");
++            let upper = f.binary(BinOp::FSub, ones_f, half_px).expect("upper");
++            let uv = f.binary(BinOp::FDiv, xy, size0_f).expect("uv");
++            let clamped = f.glsl(GlslOp::FClamp, &[uv, half_px, upper]).expect("clamp");
++            let samp = load_constexpr_samp(&mut f);
++            let si = f.sampled_image(img0, samp).expect("si");
++            let ops = ImageOperands {
++                lod: Some(zero_f),
++                ..ImageOperands::default()
++            };
++            f.sample(si, clamped, None, false, &ops).expect("sample");
++        }
++        BoundedCase::ArbitraryUvClampRejected => {
++            let lo = splat(&mut f, vec2, f32_, &[u64::from(0.25f32.to_bits()); 2]);
++            let hi = splat(&mut f, vec2, f32_, &[u64::from(0.75f32.to_bits()); 2]);
++            let uv = f.binary(BinOp::FDiv, xy, size0_f).expect("uv");
++            let clamped = f.glsl(GlslOp::FClamp, &[uv, lo, hi]).expect("clamp");
++            let samp = load_constexpr_samp(&mut f);
++            let si = f.sampled_image(img0, samp).expect("si");
++            let ops = ImageOperands {
++                lod: Some(zero_f),
++                ..ImageOperands::default()
++            };
++            f.sample(si, clamped, None, false, &ops).expect("sample");
++            let _ = (zeros_f, one_f);
++        }
++        BoundedCase::TooLargeOffsetRejected => {
++            let big = splat(&mut f, vec2, f32_, &[u64::from(100.0f32.to_bits()); 2]);
++            let shifted = f.binary(BinOp::FAdd, xy, big).expect("add");
++            let uv = f.binary(BinOp::FDiv, shifted, size0_f).expect("div");
++            let samp = load_constexpr_samp(&mut f);
++            let si = f.sampled_image(img0, samp).expect("si");
++            let ops = ImageOperands {
++                lod: Some(zero_f),
++                ..ImageOperands::default()
++            };
++            f.sample(si, uv, None, false, &ops).expect("sample");
++        }
++    }
++
++    let _ = (zeros_f, one_f, size1_f);
++    f.ret(None).expect("ret");
++    let main = f.finish().expect("finish");
++    b.entry(ExecModel::Fragment, main, Vec::new())
++        .expect("entry");
++    b.finalize().expect("finalize")
++}
++
++#[test]
++fn bounded_pixel_reads_analyzes_sampled_and_offset_reads_and_rejects_unsafe_forms() {
++    for (case, want_bounded) in [
++        (
++            BoundedCase::OffsetFetch,
++            vec![BoundedPixelRead::new(0, [5, 4], true, false, 0, 0)],
++        ),
++        (
++            BoundedCase::ExplicitSampleNormConstexpr,
++            vec![BoundedPixelRead::new(0, [4, 6], true, true, 0, 0)],
++        ),
++        (
++            BoundedCase::ImplicitSampleNormRuntimeSampler,
++            vec![BoundedPixelRead::new(0, [2, 2], false, true, 1 << 5, 0)],
++        ),
++        (
++            BoundedCase::PairScaledMatchingSampler,
++            vec![BoundedPixelRead::new(
++                0,
++                [5, 5],
++                true,
++                true,
++                1 << 2,
++                1 << 2,
++            )],
++        ),
++        (BoundedCase::PairScaledMismatchedSampler, vec![]),
++        (BoundedCase::RepeatConstexprRejected, vec![]),
++        (BoundedCase::ScaledCoordRejected, vec![]),
++        (BoundedCase::WrongSlotSizeRejected, vec![]),
++        (
++            BoundedCase::SafeUvClampAccepted,
++            vec![BoundedPixelRead::new(0, [2, 2], true, true, 0, 0)],
++        ),
++        (BoundedCase::ArbitraryUvClampRejected, vec![]),
++        (BoundedCase::TooLargeOffsetRejected, vec![]),
++    ] {
++        let mut meter = Meter::new(&Budget::default());
++        let StagePixelReads { own, bounded } =
++            stage_pixel_reads(&bounded_module(case), &[], &mut meter).expect("analysis");
++        assert_eq!(meter.ledger(), 0, "{case:?}: every charge released");
++        assert!(
++            !own.contains(&0),
++            "{case:?}: sampled/offset slot 0 stays out of strict own_pixel_textures"
++        );
++        assert_eq!(bounded, want_bounded, "{case:?}");
++    }
++}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 8dd6f7428c02a921a879e8b5463b91cc02de0f11..5b039a21a68b666eeb98e15c45aeb9f834a76792 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -2662,6 +2662,12 @@ field	metal2vulkan::pipeline::BlendState.dst_alpha	pub dst_alpha: vk::BlendFacto
+ field	metal2vulkan::pipeline::BlendState.dst_color	pub dst_color: vk::BlendFactor
+ field	metal2vulkan::pipeline::BlendState.src_alpha	pub src_alpha: vk::BlendFactor
+ field	metal2vulkan::pipeline::BlendState.src_color	pub src_color: vk::BlendFactor
++field	metal2vulkan::pipeline::BoundedPixelRead.level_zero	pub level_zero: bool
++field	metal2vulkan::pipeline::BoundedPixelRead.pixel_sampler_mask	pub pixel_sampler_mask: u64
++field	metal2vulkan::pipeline::BoundedPixelRead.radius	pub radius: [u32; 2]
++field	metal2vulkan::pipeline::BoundedPixelRead.sampled	pub sampled: bool
++field	metal2vulkan::pipeline::BoundedPixelRead.sampler_mask	pub sampler_mask: u64
++field	metal2vulkan::pipeline::BoundedPixelRead.slot	pub slot: u32
+ field	metal2vulkan::pipeline::BufferSlot.access	pub access: AccessSet
+ field	metal2vulkan::pipeline::BufferSlot.form	pub form: BufferForm
+ field	metal2vulkan::pipeline::BufferSlot.kind	pub kind: BufferKind
+@@ -3004,6 +3010,7 @@ field	metal2vulkan::pipeline::StageInputDescriptor.layouts	pub layouts: BTreeMap
+ field	metal2vulkan::pipeline::StageInputLayoutDescriptor.step_function	pub step_function: metal::StepFunction
+ field	metal2vulkan::pipeline::StageInputLayoutDescriptor.step_rate	pub step_rate: u32
+ field	metal2vulkan::pipeline::StageInputLayoutDescriptor.stride	pub stride: Option<u32>
++field	metal2vulkan::pipeline::StageModule.bounded_pixel_reads	pub bounded_pixel_reads: Vec<BoundedPixelRead>
+ field	metal2vulkan::pipeline::StageModule.entry_point	pub entry_point: String
+ field	metal2vulkan::pipeline::StageModule.in_place_colors	pub in_place_colors: Vec<u32>
+ field	metal2vulkan::pipeline::StageModule.in_place_textures	pub in_place_textures: Vec<u32>
+@@ -6289,6 +6296,7 @@ method	metal2vulkan-runtime::ColorAttachmentDescriptor::new	pub fn new(pixel_for
+ method	metal2vulkan-runtime::ColorAttachmentDescriptor::specialized	#[must_use] pub fn specialized(&self) -> ColorAttachmentDescriptor
+ method	metal2vulkan-runtime::CommandBuffer::add_completed_handler	pub fn add_completed_handler(&self, handler: impl FnOnce(&CommandBuffer) + Send + 'static) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::add_scheduled_handler	pub fn add_scheduled_handler(&self, handler: impl FnOnce(&CommandBuffer) + Send + 'static) -> Result<(), Error>
++method	metal2vulkan-runtime::CommandBuffer::add_submitted_handler	pub fn add_submitted_handler(&self, handler: impl FnOnce(&CommandBuffer) + Send + 'static) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::blit_command_encoder	pub fn blit_command_encoder(&self) -> Result<BlitCommandEncoder, Error>
+ method	metal2vulkan-runtime::CommandBuffer::commit	pub fn commit(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::compute_command_encoder	pub fn compute_command_encoder(&self, dispatch_type: DispatchType) -> Result<ComputeCommandEncoder, Error>
+@@ -6915,6 +6923,7 @@ method	metal2vulkan::pipeline::AliasView::new	pub fn new(image_format: vk::Forma
+ method	metal2vulkan::pipeline::AmplificationDraws::new	pub fn new(layered: bool, viewports: bool) -> AmplificationDraws
+ method	metal2vulkan::pipeline::BandPrimitive::patch_control_points	pub fn patch_control_points(self) -> u32
+ method	metal2vulkan::pipeline::BlendState::reads_second_output	pub fn reads_second_output(&self) -> bool
++method	metal2vulkan::pipeline::BoundedPixelRead::new	pub fn new(slot: u32, radius: [u32; 2], level_zero: bool, sampled: bool, sampler_mask: u64, pixel_sampler_mask: u64) -> Self
+ method	metal2vulkan::pipeline::ColorAttachmentDescriptor::new	pub fn new(pixel_format: metal::PixelFormat) -> ColorAttachmentDescriptor
+ method	metal2vulkan::pipeline::ColorAttachmentDescriptor::specialized	#[must_use] pub fn specialized(&self) -> ColorAttachmentDescriptor
+ method	metal2vulkan::pipeline::ColorAttachmentState::new	pub fn new(format: vk::Format, write_mask: vk::ColorComponentFlags, blend: Option<BlendState>) -> ColorAttachmentState
+@@ -7448,6 +7457,7 @@ struct	metal2vulkan::pipeline::AirUserKey	#[cfg_attr(feature = "serde", derive(s
+ struct	metal2vulkan::pipeline::AliasView	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub struct AliasView
+ struct	metal2vulkan::pipeline::AmplificationDraws	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub struct AmplificationDraws
+ struct	metal2vulkan::pipeline::BlendState	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct BlendState
++struct	metal2vulkan::pipeline::BoundedPixelRead	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct BoundedPixelRead
+ struct	metal2vulkan::pipeline::BufferSlot	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct BufferSlot
+ struct	metal2vulkan::pipeline::ColorAttachmentDescriptor	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct ColorAttachmentDescriptor
+ struct	metal2vulkan::pipeline::ColorAttachmentState	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct ColorAttachmentState
+diff --git a/crates/metal2vulkan/tests/api_surface.rs b/crates/metal2vulkan/tests/api_surface.rs
+index 4cc012a27ebc9e73d9191567c0854d6384408ba5..198cf574de38bbcd9f3eab7b7c2662ef8b249959 100644
+--- a/crates/metal2vulkan/tests/api_surface.rs
++++ b/crates/metal2vulkan/tests/api_surface.rs
+@@ -393,6 +393,7 @@ surface! {
+         struct TessellationState N;
+         struct AccessSet N;
+         enum AttributeFetch E;
++        struct BoundedPixelRead N;
+         enum BufferForm N;
+         enum BufferKind N;
+         struct BufferSlot N;
