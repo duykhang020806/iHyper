@@ -9,7 +9,7 @@ Signed-off-by: DuyKhang <contact@mahira.top>
  1 file changed, 5 insertions(+), 3 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index bdc4051ab0ab17254c95c2497a0dc849391f4963..16eab6aece5f00b5c3cd195e59f6b79d08cee141 100644
+index 56cda1d1360742cad94f1854b7f517c72789569d..0b08756f8fb1367bd6e27d3a4dfb3f13b9951f5c 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
 @@ -4077,14 +4077,16 @@ impl<P: ApiPlatform> GraphicsControl<P> {

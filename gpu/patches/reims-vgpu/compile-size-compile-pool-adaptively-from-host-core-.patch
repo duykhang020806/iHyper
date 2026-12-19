@@ -10,7 +10,7 @@ Signed-off-by: DuyKhang <contact@mahira.top>
  1 file changed, 24 insertions(+), 7 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
-index f8f2f58872f0e5cdbcce0d978f621e8a2513178f..8fd458a33cc25c099f58ffc31df3d3708ad04a86 100644
+index 675eafdbe9882c836fef34b74aed5a13d30cef23..307bc9ef837974ec311e46bc78bde58a834b3e27 100644
 --- a/crates/reims-vgpu/src/graphics/compile.rs
 +++ b/crates/reims-vgpu/src/graphics/compile.rs
 @@ -172,8 +172,27 @@ use reims_vgpu_vulkan::exit_gate;
@@ -43,7 +43,7 @@ index f8f2f58872f0e5cdbcce0d978f621e8a2513178f..8fd458a33cc25c099f58ffc31df3d370
  
  /// The target of each compile's line.
  const LOG_TARGET: &str = "reims_vgpu::graphics::compile";
-@@ -541,10 +560,8 @@ impl CompilePool {
+@@ -514,10 +533,8 @@ impl CompilePool {
      /// the most. A thread the host refuses is not started; with none, compiles run where they
      /// are handed over. `now` reads the platform's monotonic clock.
      pub(crate) fn new(now: Now) -> CompilePool {
@@ -56,7 +56,7 @@ index f8f2f58872f0e5cdbcce0d978f621e8a2513178f..8fd458a33cc25c099f58ffc31df3d370
      }
  
      /// The platform's monotonic clock, as the pool reads it.
-@@ -592,7 +609,7 @@ impl CompilePool {
+@@ -565,7 +582,7 @@ impl CompilePool {
              }
          }
          let mut state = shared.state.lock();
