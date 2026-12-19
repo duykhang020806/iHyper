@@ -70,3 +70,4 @@ pool-ahb_pool-add-adaptive-ghost-hit-idle-cap-and-pr.patch
 pool-ahb_pool-add-REIMS_VGPU_AHB_ZEROCOPY-env-gate-a.patch
 rt_platform-add-opt-in-Android-import_android_hardwa.patch
 reims-vgpu-wire-opt-in-AhbPool-probe-and-fix-HostMap.patch
+reims-vgpu-emit-ahb-probe-and-ahb-iosurface-telemetr.patch

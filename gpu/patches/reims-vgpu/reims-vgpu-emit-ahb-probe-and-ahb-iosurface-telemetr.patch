@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 22:30:43 +0700
+Subject: [PATCH] reims-vgpu: emit ahb-probe and ahb-iosurface telemetry
+ unconditionally on stderr
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ .../src/rt_platform/buffer.rs                 |  9 +++
+ crates/reims-vgpu/src/platform/rt.rs          | 61 +++++++++++++++----
+ 2 files changed, 57 insertions(+), 13 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 169e4c38438e2848fa847b3fe9d1f65eed8fecd7..6748d75d7a8d8488a875bb680aedd6e2aeac3228 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -2683,6 +2683,15 @@ fn copied(
+             (homes.0.lock()).insert(block.id, at.as_ptr().addr().to_u64());
+             super::diag::copy_made(block.id);
+             crate::answer::count_kind(IMPORTS_COPIED);
++            #[cfg(target_os = "android")]
++            {
++                static AHB_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                if *AHB_ENABLED
++                    .get_or_init(|| std::env::var("REIMS_VGPU_AHB_ZEROCOPY").is_ok_and(|v| v == "1"))
++                {
++                    crate::answer::count_kind("ahb-iosurface-fallback-guest-memfd");
++                }
++            }
+             if !COPIED_SAID.swap(true, Ordering::Relaxed) {
+                 log::info!(
+                     target: TARGET,
+diff --git a/crates/reims-vgpu/src/platform/rt.rs b/crates/reims-vgpu/src/platform/rt.rs
+index dd286b3e0b2532c4482bc975f248c3f4efc7d2bd..6ffe7b34509eb517938d5b0f12380d1863dce54d 100644
+--- a/crates/reims-vgpu/src/platform/rt.rs
++++ b/crates/reims-vgpu/src/platform/rt.rs
+@@ -35,15 +35,17 @@ fn host_memory_blocks(
+ 
+ /// Probes the opt-in `AhbPool` + `AndroidAhbBackend` once when `REIMS_VGPU_AHB_ZEROCOPY=1`,
+ /// verifying `AHARDWAREBUFFER_FORMAT_BLOB` allocation, Vulkan import, pool reuse, and deferred
+-/// release, and logs the structured telemetry line. Always keeps `copied.rs` as fallback.
++/// release. Always writes to stderr (`gpu-host.log`) regardless of `REIMS_VGPU_LOG` level, and
++/// strictly separates probe diagnostics (`ahb-probe:`) from real guest IOSurface imports
++/// (`ahb-iosurface:`). Never counts probe bytes as `avoided_staging_bytes`.
+ fn probe_ahb_pool(device: &<RtPlatform as Platform>::Device) {
+     static ONCE: std::sync::Once = std::sync::Once::new();
+     ONCE.call_once(|| {
+         let cfg = crate::pool::AhbPoolConfig::from_env();
+         if !cfg.enabled {
+-            log::info!(
+-                "ahb-pool: disabled ({}=0); using copied.rs fallback",
+-                "REIMS_VGPU_AHB_ZEROCOPY"
++            eprintln!(
++                "ahb-probe: enabled=0 status=disabled counts_as_zerocopy=0 \
++                 fallback_reason=env_disabled"
+             );
+             return;
+         }
+@@ -52,12 +54,17 @@ fn probe_ahb_pool(device: &<RtPlatform as Platform>::Device) {
+             let pool = crate::pool::AhbPool::new(cfg);
+             let mut backend = crate::pool::AndroidAhbBackend::new(device.clone_ref());
+             let probe_size = 64u64 << 10;
++            let t0 = std::time::Instant::now();
+             let first = pool.acquire(&mut backend, probe_size);
++            pool.record_sync_ns(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+             match first {
+                 Ok(block) => {
+                     let mem_type = block.handle.memory_type;
+                     let size = block.class_bytes;
++                    let t1 = std::time::Instant::now();
+                     pool.release(&mut backend, block);
++                    pool.record_sync_ns(t1.elapsed().as_nanos().min(u64::MAX as u128) as u64);
++                    let t2 = std::time::Instant::now();
+                     let reused = match pool.acquire(&mut backend, probe_size) {
+                         Ok(b2) => {
+                             pool.release(&mut backend, b2);
+@@ -66,20 +73,45 @@ fn probe_ahb_pool(device: &<RtPlatform as Platform>::Device) {
+                         Err(_) => false,
+                     };
+                     pool.drain(&mut backend);
++                    pool.record_sync_ns(t2.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                     let stats = pool.stats();
+-                    log::info!(
+-                        "ahb-pool: enabled=1 probe=ok memory_type={mem_type} probe_size={size} \
+-                         reused={reused} {}",
+-                        stats.summary_line()
++                    eprintln!(
++                        "ahb-probe: enabled=1 status=ok counts_as_zerocopy=0 memory_type={mem_type} \
++                         probe_size={size} reused={reused} imports_ok={} imports_failed={} \
++                         pool_hits={} pool_misses={} sync_ns_total={} sync_ns_max={} \
++                         avoided_staging_bytes=0 fallback_reason=none",
++                        stats.imports_ok,
++                        stats.imports_failed,
++                        stats.hits,
++                        stats.misses,
++                        stats.sync_ns_total,
++                        stats.sync_ns_max,
++                    );
++                    eprintln!(
++                        "ahb-iosurface: enabled=1 active=0 imports_ok=0 imports_failed=0 \
++                         pool_hits=0 pool_misses=0 avoided_staging_bytes=0 \
++                         fallback_reason=guest_memfd_not_ahb"
+                     );
+                 }
+                 Err(why) => {
+                     pool.drain(&mut backend);
+                     let stats = pool.stats();
+-                    log::warn!(
+-                        "ahb-pool: enabled=1 probe=refused reason={why:?}; falling back to \
+-                         copied.rs {}",
+-                        stats.summary_line()
++                    eprintln!(
++                        "ahb-probe: enabled=1 status=refused counts_as_zerocopy=0 memory_type=none \
++                         probe_size={probe_size} reused=false imports_ok={} imports_failed={} \
++                         pool_hits={} pool_misses={} sync_ns_total={} sync_ns_max={} \
++                         avoided_staging_bytes=0 fallback_reason={why:?}",
++                        stats.imports_ok,
++                        stats.imports_failed,
++                        stats.hits,
++                        stats.misses,
++                        stats.sync_ns_total,
++                        stats.sync_ns_max,
++                    );
++                    eprintln!(
++                        "ahb-iosurface: enabled=1 active=0 imports_ok=0 imports_failed=0 \
++                         pool_hits=0 pool_misses=0 avoided_staging_bytes=0 \
++                         fallback_reason=probe_refused"
+                     );
+                 }
+             }
+@@ -87,7 +119,10 @@ fn probe_ahb_pool(device: &<RtPlatform as Platform>::Device) {
+         #[cfg(not(target_os = "android"))]
+         {
+             let _ = device;
+-            log::info!("ahb-pool: enabled=1 skipped on non-Android host; using copied.rs fallback");
++            eprintln!(
++                "ahb-probe: enabled=1 status=skipped counts_as_zerocopy=0 \
++                 fallback_reason=non_android_host"
++            );
+         }
+     });
+ }
