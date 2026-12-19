@@ -222,7 +222,7 @@
     <string name="settings_download_connections_many">%1$d kết nối</string>
     <string name="settings_device_current">đang chạy</string>
     <string name="settings_device_switch">Chuyển sang %1$s?</string>
-    <string name="settings_device_switch_detail">%1$s đang tắt; dữ liệu trên đó vẫn được giữ nguyên. Thiết bị chưa có firmware sẽ tải firmware trước.</string>
+    <string name="settings_device_switch_detail">%1$s sẽ được tắt nguồn; dữ liệu trên đó vẫn được giữ nguyên. Thiết bị chưa có firmware sẽ tải firmware trước.</string>
     <string name="settings_nav_bar">Thanh điều hướng Android</string>
     <string name="settings_nav_bar_on">Luôn hiển thị dưới màn hình để thao tác vuốt lên từ cạnh dưới luôn vào iOS</string>
     <string name="settings_nav_bar_off">Ẩn đi; vuốt từ cạnh dưới có thể gọi lại thanh điều hướng</string>
