@@ -1557,6 +1557,19 @@ void test_guest_prioritizes_springboard_without_starving_apps() {
             std::binary_search(chosen.begin(), chosen.end(), 539) &&
             !std::binary_search(chosen.begin(), chosen.end(), 509),
         "all 30 remaining slots go to the most recently named apps");
+
+  // Past the 128-guest roster limit, only the newest SpringBoard is protected from eviction.
+  for (int32_t tid = 540; tid < 660; ++tid) {
+    fake.guests[tid] = "app";
+    hint.add_guest(tid);
+  }
+  hint.report(5000000, 8000000);
+  check(fake.made.size() >= 2, "session updates after roster churn");
+  const auto& after = fake.made.back();
+  check(std::binary_search(after.begin(), after.end(), 499),
+        "compositor stays protected past 128-guest roster limit");
+  check(std::binary_search(after.begin(), after.end(), 501),
+        "newest SpringBoard stays protected past 128-guest roster limit");
 }
 
 int main() {
