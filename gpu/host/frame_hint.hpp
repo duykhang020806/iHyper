@@ -264,7 +264,11 @@ class FrameHint {
     guests_.push_back({tid, comm, compositor});
     if (guests_.size() > kMaxGuests) prune_guests();
     if (guests_.size() > kMaxGuests) {
-      auto app = std::find_if(guests_.begin(), guests_.end(), [](const Guest& guest) { return !guest.compositor; });
+      auto app = std::find_if(guests_.begin(), guests_.end(), [](const Guest& guest) {
+        return !guest.compositor && !is_shell_guest(guest.comm);
+      });
+      if (app == guests_.end())
+        app = std::find_if(guests_.begin(), guests_.end(), [](const Guest& guest) { return !guest.compositor; });
       guests_.erase(app != guests_.end() ? app : guests_.begin());
     }
     guests_changed_ = true;
@@ -582,14 +586,31 @@ class FrameHint {
     }
   }
 
+  // Whether a guest thread name matches SpringBoard (with or without /proc's trailing newline).
+  static bool is_shell_guest(const std::string& comm) {
+    return comm == "SpringBoard" || comm == "SpringBoard\n";
+  }
+
   // The order the guest's session takes iOS's threads in where it takes fewer than all: the
-  // compositor's, which every frame crosses, then the apps' from the one named last.
+  // compositor's, which every frame crosses; then at most one SpringBoard main thread (the
+  // newest), which drives Dynamic Island, Home Screen and the app switcher; then all remaining
+  // app threads from the one named last. Capping shell priority at one slot keeps at least 30 of
+  // the 32 ADPF slots available to other apps.
   std::vector<int32_t> ranked_guests() const {
     std::vector<int32_t> ranked;
     ranked.reserve(guests_.size());
-    for (bool compositor : {true, false})
-      for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
-        if (it->compositor == compositor) ranked.push_back(it->tid);
+    for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
+      if (it->compositor) ranked.push_back(it->tid);
+    int32_t shell_tid = -1;
+    for (auto it = guests_.rbegin(); it != guests_.rend(); ++it) {
+      if (!it->compositor && is_shell_guest(it->comm)) {
+        shell_tid = it->tid;
+        ranked.push_back(it->tid);
+        break;
+      }
+    }
+    for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
+      if (!it->compositor && it->tid != shell_tid) ranked.push_back(it->tid);
     return ranked;
   }
 
