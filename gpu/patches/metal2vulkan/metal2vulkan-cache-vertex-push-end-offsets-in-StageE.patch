@@ -1,4 +1,4 @@
-From 8102bc0e2c25a9afcfdb15e552c06910cd68ddfc Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: DuyKhang <contact@mahira.top>
 Date: Sat, 19 Dec 2026 19:59:24 +0700
 Subject: [PATCH] metal2vulkan: cache vertex push-end offsets in StageEntries
@@ -12,7 +12,7 @@ Signed-off-by: DuyKhang <contact@mahira.top>
  3 files changed, 189 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
-index b3ef6fc7b..1a593365b 100644
+index b3ef6fc7b4bf190dde2842a8a87045b8b5d41ea5..1a593365b838618ed0de7d671e198659cfeea0ab 100644
 --- a/crates/metal2vulkan/src/pipeline/compile.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile.rs
 @@ -953,9 +953,14 @@ pub(crate) const KEPT_DECODES: usize = 4;
@@ -242,7 +242,7 @@ index b3ef6fc7b..1a593365b 100644
 +    }
 +}
 diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
-index 6f37c6db7..89c682ff2 100644
+index 6f37c6db7dabb83921487cc8e90b662019165e8c..89c682ff29d9cde5ebc456ef9f1c641d2b9a05f6 100644
 --- a/crates/metal2vulkan/src/pipeline/compile/api.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
 @@ -381,7 +381,9 @@ impl Device {
@@ -257,7 +257,7 @@ index 6f37c6db7..89c682ff2 100644
                  }
                  StageSource::Compiled(c) => (
 diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
-index 1b55d4043..12a76ff30 100644
+index 1b55d4043b10bf8a4ed3f876bfc6a2b7a489554e..12a76ff30ee1eced4027127f5cb336ee2fab1ab1 100644
 --- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
 @@ -1214,6 +1214,11 @@ fn one_entry_set_specializes_a_sweeps_stages_once() {
@@ -272,6 +272,3 @@ index 1b55d4043..12a76ff30 100644
      // A set of its own for every state specializes both stages for every state, which is the
      // work the shared set spares.
      let apart = (0..8)
--- 
-2.55.0.windows.2
-

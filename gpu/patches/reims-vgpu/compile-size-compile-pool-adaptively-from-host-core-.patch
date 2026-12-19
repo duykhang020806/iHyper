@@ -1,4 +1,4 @@
-From 18328cf95c3418534a1aa2f14f6fa25592cc8e60 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: DuyKhang <contact@mahira.top>
 Date: Sat, 19 Dec 2026 19:59:27 +0700
 Subject: [PATCH] compile: size compile pool adaptively from host core count
@@ -10,7 +10,7 @@ Signed-off-by: DuyKhang <contact@mahira.top>
  1 file changed, 24 insertions(+), 7 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
-index f8f2f5887..8fd458a33 100644
+index f8f2f58872f0e5cdbcce0d978f621e8a2513178f..8fd458a33cc25c099f58ffc31df3d3708ad04a86 100644
 --- a/crates/reims-vgpu/src/graphics/compile.rs
 +++ b/crates/reims-vgpu/src/graphics/compile.rs
 @@ -172,8 +172,27 @@ use reims_vgpu_vulkan::exit_gate;
@@ -65,6 +65,3 @@ index f8f2f5887..8fd458a33 100644
          state.held_most = state.prepasses_most;
          if started == 0 {
              log::warn!(
--- 
-2.55.0.windows.2
-

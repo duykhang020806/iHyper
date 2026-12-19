@@ -1,4 +1,4 @@
-From 3ec740868bd9efcf0a34f85baaff069e47c7f00b Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: DuyKhang <contact@mahira.top>
 Date: Sat, 19 Dec 2026 19:59:28 +0700
 Subject: [PATCH] surface_cache: raise staging spare pool from 2 to 4 pieces
@@ -10,7 +10,7 @@ Signed-off-by: DuyKhang <contact@mahira.top>
  1 file changed, 5 insertions(+), 4 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-index f31761266..65b4e70ec 100644
+index f317612666b281e95e1f7b23eaa8512103c61894..65b4e70ec4421e6b7d158585bd0218b50aa11d04 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 @@ -8563,7 +8563,7 @@ impl<P: Platform> SurfaceCaches<P> {
@@ -36,6 +36,3 @@ index f31761266..65b4e70ec 100644
  
  /// The staged copies' kept pieces (the module doc, "Staged copies"): `cap` bytes of whole pieces,
  /// `piece` bytes each, which circulate. A copy takes an idle one for each piece it needs, of any
--- 
-2.55.0.windows.2
-

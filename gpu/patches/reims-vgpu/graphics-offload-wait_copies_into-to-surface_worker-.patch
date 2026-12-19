@@ -1,4 +1,4 @@
-From f9a4bd9c3efb75912b3f74ec256f80d223c7ee7b Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: DuyKhang <contact@mahira.top>
 Date: Sat, 19 Dec 2026 19:59:27 +0700
 Subject: [PATCH] graphics: offload wait_copies_into to surface_worker (#294)
@@ -9,7 +9,7 @@ Signed-off-by: DuyKhang <contact@mahira.top>
  1 file changed, 5 insertions(+), 3 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index bdc4051ab..16eab6aec 100644
+index bdc4051ab0ab17254c95c2497a0dc849391f4963..16eab6aece5f00b5c3cd195e59f6b79d08cee141 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
 @@ -4077,14 +4077,16 @@ impl<P: ApiPlatform> GraphicsControl<P> {
@@ -32,6 +32,3 @@ index bdc4051ab..16eab6aec 100644
              let wants_address = answer.wants_address();
              let (status, at, answer) = {
                  let _carried = me.reset_gate.read_recursive();
--- 
-2.55.0.windows.2
-

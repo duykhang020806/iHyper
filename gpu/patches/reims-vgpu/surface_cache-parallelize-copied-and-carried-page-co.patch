@@ -1,4 +1,4 @@
-From 2f32dc1313843b0c617549ea9998cf90f9c80dae Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: DuyKhang <contact@mahira.top>
 Date: Sat, 19 Dec 2026 19:59:27 +0700
 Subject: [PATCH] surface_cache: parallelize copied and carried page copies via
@@ -10,7 +10,7 @@ Signed-off-by: DuyKhang <contact@mahira.top>
  1 file changed, 725 insertions(+), 43 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-index 411add216..f31761266 100644
+index 411add216df893996afa998cc361a5406a6b432d..f317612666b281e95e1f7b23eaa8512103c61894 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 @@ -2498,10 +2498,348 @@ impl<P: Platform> Named<P> {
@@ -836,6 +836,3 @@ index 411add216..f31761266 100644
 +        }
 +    }
  }
--- 
-2.55.0.windows.2
-
