@@ -72,3 +72,4 @@ rt_platform-add-opt-in-Android-import_android_hardwa.patch
 reims-vgpu-wire-opt-in-AhbPool-probe-and-fix-HostMap.patch
 reims-vgpu-emit-ahb-probe-and-ahb-iosurface-telemetr.patch
 rt_platform-copied-skip-re-reading-matching-prefix-i.patch
+rt_platform-copied-attribute-unbound-vs-demoted-writ.patch
