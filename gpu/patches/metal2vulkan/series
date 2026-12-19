@@ -117,3 +117,6 @@ runtime-raise-render_pass-KEPT-from-64-to-256-86.patch
 runtime-raise-kernel_map-KERNEL_ENTRIES-from-1024-to.patch
 runtime-stack-allocate-sampler-descriptor-writes-91.patch
 runtime-avoid-per-read-Vec-allocation-in-Held-plan-9.patch
+runtime-direct-clear-sRGB-UNORM-twin-shadows-and-reu.patch
+runtime-add-bounded-adaptive-backoff-for-idle-pool-e.patch
+metal2vulkan-cache-uniform_varyings-in-StageEntries-.patch
