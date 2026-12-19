@@ -1613,7 +1613,7 @@ void test_target_held_on_spike_relaxed_when_caught_up() {
   // Close guest session (all guest threads exit), then recreate it on a slow (30 Hz) display:
   // the new guest session must not inherit the stale 120 Hz target.
   fake.guests.clear();
-  fake.now_ns += 5000000000LL;
+  fake.now += 5000000000LL;
   hint.report(4000000, 8333332);
   fake.guests[501] = "app";
   hint.add_guest(501);
