@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 15:36:15 +0700
+Subject: [PATCH] runtime: transition overwritten shadow subresources from
+ UNDEFINED
+
+When shadow_copies clears a color shadow subresource via vkCmdClearColorImage
+or copies an entire mip level ([0, mip_w) x [0, mip_h)) via vkCmdCopyImage on
+devices without unified image layouts (e.g. Adreno), every texel in that
+subresource range is overwritten before returning to SHADER_READ_ONLY_OPTIMAL.
+
+Split shadow away barriers per contiguous overwritten run and transition
+those subresources from VK_IMAGE_LAYOUT_UNDEFINED to TRANSFER_DST_OPTIMAL
+instead of SHADER_READ_ONLY_OPTIMAL, avoiding unnecessary content preservation
+on TBDR GPUs and reducing home_moves counts while preserving old layouts for
+partial copies and unified-layout devices.
+
+Upstream-Status: Pending
+Signed-off-by: khang <pk.duykhang@gmail.com>
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ .../src/render_encoder.rs                     |  29 ++-
+ crates/metal2vulkan-runtime/src/shadow.rs     | 171 ++++++++++++++++--
+ crates/metal2vulkan-runtime/src/texture.rs    |   9 +
+ 3 files changed, 195 insertions(+), 14 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7f217a22139d03c2f61f9337e2ea6ced260ec199..e5f1760878528d91c2833bd07654324c05a07b05 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -324,6 +324,8 @@ struct Shadowed {
+     home: vk::ImageLayout,
+     /// The bytes of a texel.
+     texel: u64,
++    /// Level 0 `[width, height]` of the root image backing `shadow`.
++    base_extent: [u32; 2],
+     held: Held,
+     /// The colour the pass cleared the rendered level and layer to, where the shadow is of the
+     /// attachment's format, so that a clear of the shadow with it writes the texels the pass's
+@@ -3607,6 +3609,7 @@ impl RenderCommandEncoder {
+                         layout: target.layout,
+                         home: a.home,
+                         texel: target.texture.texel_bytes(),
++                        base_extent: target.texture.shadow_base_extent(),
+                         held,
+                         cleared: target.clear_color().filter(|_| same),
+                         resolved,
+@@ -3684,8 +3687,30 @@ impl RenderCommandEncoder {
+                 away.push(layout_barrier(s.image, at, s.home, source));
+                 back.push(layout_barrier(s.image, at, source, s.home));
+             }
+-            for at in shadow::ranges(&areas).into_iter().map(range) {
+-                away.push(layout_barrier(s.shadow, at, read_only, destination));
++            let shadow_ranges = shadow::ranges(&areas);
++            if read_only != destination {
++                let cleared = clear
++                    .filter(|_| s.aspects == vk::ImageAspectFlags::COLOR)
++                    .map(|_| s.rendered);
++                let full = shadow::full_overwrite_ranges(&copied, s.base_extent, cleared);
++                for (discard, span) in shadow::away_ranges(&shadow_ranges, &full) {
++                    let old = match discard {
++                        true => vk::ImageLayout::UNDEFINED,
++                        false => read_only,
++                    };
++                    away.push(layout_barrier(s.shadow, range(span), old, destination));
++                }
++            } else {
++                for &span in &shadow_ranges {
++                    away.push(layout_barrier(
++                        s.shadow,
++                        range(span),
++                        read_only,
++                        destination,
++                    ));
++                }
++            }
++            for at in shadow_ranges.into_iter().map(range) {
+                 back.push(layout_barrier(s.shadow, at, destination, read_only));
+             }
+             if copied.is_empty() {
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index da5f194f5e077414e904b4349ea6722a48fde49b..c3493d89e056a446bda97a662b51174eaf5a9513 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -175,16 +175,24 @@ pub(crate) fn own_pixel(level: u32, layer: u32, size: [u32; 2], scissor: [[u32;
+     }
+ }
+ 
++/// The width and height of mip `level` for a root image of extent `base`.
++pub(crate) fn mip_extent(base: [u32; 2], level: u32) -> [u32; 2] {
++    [(base[0] >> level).max(1), (base[1] >> level).max(1)]
++}
++
+ /// What a draw reads through any other slot: every level and layer of a texture whose first
+ /// level and layer are `level` and `layer` of its image, of `levels` levels and `layers` layers,
+ /// the image's first level `size` texels. One area a level.
+ pub(crate) fn whole(level: u32, levels: u32, layer: u32, layers: u32, size: [u32; 2]) -> Vec<Area> {
+     (level..level + levels)
+-        .map(|level| Area {
+-            level,
+-            layers: [layer, layer + layers],
+-            x: [0, (size[0] >> level).max(1)],
+-            y: [0, (size[1] >> level).max(1)],
++        .map(|level| {
++            let [w, h] = mip_extent(size, level);
++            Area {
++                level,
++                layers: [layer, layer + layers],
++                x: [0, w],
++                y: [0, h],
++            }
+         })
+         .collect()
+ }
+@@ -201,16 +209,15 @@ pub(crate) fn clears(areas: &[Area], rendered: (u32, u32), area: [u32; 2]) -> bo
+             .all(|a| a.layers == [layer, layer + 1] && a.x[1] <= area[0] && a.y[1] <= area[1])
+ }
+ 
+-/// The subresources `areas` reach, each a level and a range of its layers, the ranges of one level
+-/// joined where they meet or overlap: what a copy's barriers move, each subresource once.
+-pub(crate) fn ranges(areas: &[Area]) -> Vec<(u32, [u32; 2])> {
+-    let mut ranges: Vec<(u32, [u32; 2])> = (areas.iter())
+-        .filter(|area| !area.is_empty())
+-        .map(|area| (area.level, area.layers))
+-        .collect();
++/// Joins sorted or unsorted `(level, [first, end])` subresource ranges where they meet or
++/// overlap on the same mip level.
++fn join_ranges(mut ranges: Vec<(u32, [u32; 2])>) -> Vec<(u32, [u32; 2])> {
+     ranges.sort_unstable();
+     let mut joined: Vec<(u32, [u32; 2])> = Vec::new();
+     for (level, layers) in ranges {
++        if layers[0] >= layers[1] {
++            continue;
++        }
+         match joined.last_mut() {
+             Some((last, span)) if *last == level && layers[0] <= span[1] => {
+                 span[1] = span[1].max(layers[1]);
+@@ -221,6 +228,74 @@ pub(crate) fn ranges(areas: &[Area]) -> Vec<(u32, [u32; 2])> {
+     joined
+ }
+ 
++/// The subresources `areas` reach, each a level and a range of its layers, the ranges of one level
++/// joined where they meet or overlap: what a copy's barriers move, each subresource once.
++pub(crate) fn ranges(areas: &[Area]) -> Vec<(u32, [u32; 2])> {
++    join_ranges(
++        (areas.iter())
++            .filter(|area| !area.is_empty())
++            .map(|area| (area.level, area.layers))
++            .collect(),
++    )
++}
++
++/// Subresource ranges from `copied` that overwrite their entire mip level (`[0, mip_w) × [0, mip_h)`)
++/// and any cleared color subresource `cleared`, safe to transition from `VK_IMAGE_LAYOUT_UNDEFINED`
++/// before the clear/copy writes them.
++pub(crate) fn full_overwrite_ranges(
++    copied: &[Area],
++    base: [u32; 2],
++    cleared: Option<(u32, u32)>,
++) -> Vec<(u32, [u32; 2])> {
++    let mut full: Vec<(u32, [u32; 2])> = copied
++        .iter()
++        .filter(|area| {
++            !area.is_empty() && {
++                let [w, h] = mip_extent(base, area.level);
++                area.x == [0, w] && area.y == [0, h]
++            }
++        })
++        .map(|area| (area.level, area.layers))
++        .collect();
++    if let Some((level, layer)) = cleared {
++        full.push((level, [layer, layer + 1]));
++    }
++    join_ranges(full)
++}
++
++/// Splits each subresource range in `ranges` into contiguous `(discard_from_undefined, range)`
++/// runs according to whether each layer is completely overwritten in `full`.
++pub(crate) fn away_ranges(
++    ranges: &[(u32, [u32; 2])],
++    full: &[(u32, [u32; 2])],
++) -> Vec<(bool, (u32, [u32; 2]))> {
++    let mut out = Vec::with_capacity(ranges.len());
++    for &(level, [first, end]) in ranges {
++        if first >= end {
++            continue;
++        }
++        let mut cursor = first;
++        for &(f_level, [f_first, f_end]) in full {
++            if f_level != level || f_end <= cursor || f_first >= end {
++                continue;
++            }
++            if f_first > cursor {
++                out.push((false, (level, [cursor, f_first])));
++            }
++            let hi = f_end.min(end);
++            out.push((true, (level, [cursor.max(f_first), hi])));
++            cursor = hi;
++            if cursor >= end {
++                break;
++            }
++        }
++        if cursor < end {
++            out.push((false, (level, [cursor, end])));
++        }
++    }
++    out
++}
++
+ /// `ranges` parted at the rendered `level` and `layer`: whether one of them holds it, and the
+ /// rest of them without it, which lie at home.
+ pub(crate) fn parted(
+@@ -489,3 +564,75 @@ fn add(areas: &mut Vec<Area>, area: Area) {
+         false => areas.push(area),
+     }
+ }
++
++#[cfg(test)]
++mod away_ranges_tests {
++    use super::{away_ranges, full_overwrite_ranges, mip_extent, ranges, Area};
++
++    fn box_area(level: u32, layers: [u32; 2], x: [u32; 2], y: [u32; 2]) -> Area {
++        Area {
++            level,
++            layers,
++            x,
++            y,
++        }
++    }
++
++    #[test]
++    fn full_clear_and_full_copies_transition_from_undefined_while_partials_preserve() {
++        let base = [101, 55];
++        assert_eq!(mip_extent(base, 0), [101, 55]);
++        assert_eq!(mip_extent(base, 1), [50, 27]);
++
++        // Full clear on layer 0 only -> single UNDEFINED range.
++        let cleared = [box_area(0, [0, 1], [0, 32], [0, 32])];
++        let full = full_overwrite_ranges(&[], base, Some((0, 0)));
++        assert_eq!(
++            away_ranges(&ranges(&cleared), &full),
++            vec![(true, (0, [0, 1]))]
++        );
++
++        // Cleared layer 0 + partial copy on layer 1 -> split into UNDEFINED + preserved.
++        let mixed = [
++            box_area(0, [0, 1], [0, 32], [0, 32]),
++            box_area(0, [1, 2], [4, 16], [4, 16]),
++        ];
++        let full_mixed = full_overwrite_ranges(&mixed[1..], base, Some((0, 0)));
++        assert_eq!(
++            away_ranges(&ranges(&mixed), &full_mixed),
++            vec![(true, (0, [0, 1])), (false, (0, [1, 2]))]
++        );
++
++        // Full copy on middle layer 2 inside [0, 5) splits cleanly into false / true / false.
++        let full_mid = full_overwrite_ranges(
++            &[box_area(0, [2, 3], [0, 101], [0, 55])],
++            base,
++            None,
++        );
++        assert_eq!(
++            away_ranges(&[(0, [0, 5])], &full_mid),
++            vec![
++                (false, (0, [0, 2])),
++                (true, (0, [2, 3])),
++                (false, (0, [3, 5])),
++            ]
++        );
++
++        // Odd mip level 1 full copy matches shifted extent [50, 27], while two disjoint partials
++        // that together span [0, 50) stay conservative (false).
++        let mip_full = box_area(1, [0, 3], [0, 50], [0, 27]);
++        let two_halves = [
++            box_area(1, [3, 4], [0, 25], [0, 27]),
++            box_area(1, [3, 4], [25, 50], [0, 27]),
++        ];
++        let full_mip = full_overwrite_ranges(
++            &[mip_full, two_halves[0], two_halves[1]],
++            base,
++            None,
++        );
++        assert_eq!(
++            away_ranges(&[(1, [0, 4])], &full_mip),
++            vec![(true, (1, [0, 3])), (false, (1, [3, 4]))]
++        );
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index bffb1de1803195357c9261feab154eafbb2378a3..0eb553bac3e17032be559b517eec9a98f6e331d7 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -8481,6 +8481,15 @@ pub(crate) trait TextureObject {
+             .map(|shadowing| shadowing.made.2.format)
+     }
+ 
++    /// The width and height of level 0 of the root image backing this texture's shadow.
++    fn shadow_base_extent(&self) -> [u32; 2] {
++        let root = match &self.object().view {
++            Some(view) => &view.parent.descriptor,
++            None => &self.object().descriptor,
++        };
++        [root.width, root.height]
++    }
++
+     /// What a draw reads of its image through it (`crate::shadow`): with `own_pixel`, the draw's
+     /// scissor (per axis `[first, end)`), the rectangle a fragment function that reads only at its
+     /// own pixel reads of its first level and layer; else every level and layer it reaches.
