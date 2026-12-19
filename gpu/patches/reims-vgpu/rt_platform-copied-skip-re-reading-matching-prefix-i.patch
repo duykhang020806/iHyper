@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 22:50:44 +0700
+Subject: [PATCH] rt_platform/copied: skip re-reading matching prefix in
+ copy_in_use and log read probe
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ .../src/rt_platform/copied.rs                 | 75 +++++++++++++++----
+ 1 file changed, 60 insertions(+), 15 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index d9e00a31ac7cc80a239d4109769afb2260557bb7..ef2d09e01d64092fadc80def2442a1da39a2356a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -777,6 +777,11 @@ unsafe fn shared_reads_slow(copy: NonNull<u8>, cap: usize) -> bool {
+         let copy_ns =
+             unsafe { probe_read_min_ns(copy.as_ptr(), PROBE_BYTES, PROBE_PASSES, PROBE_ROUNDS) };
+         let slow = copy_ns >= ram_ns.saturating_mul(SLOW_RATIO) && copy_ns >= MIN_SLOW_NS;
++        eprintln!(
++            "copied: Shared CPU read probe: copy {} us vs RAM {} us per 256 KiB -> shadow_reads={slow}",
++            copy_ns / 1_000,
++            ram_ns / 1_000,
++        );
+         log::info!(
+             target: "reims_vgpu_vulkan::rt_platform",
+             "copied: Shared CPU read probe: copy {} us vs RAM {} us per 256 KiB -> shadow_reads={slow}",
+@@ -2132,23 +2137,47 @@ impl Copied {
+                 .map_or(copy.cast_const(), |words| words.as_ptr().cast());
+             // SAFETY: both ranges hold CHUNK readable bytes. The baseline lock spans the
+             // comparison and a first writable use always takes its snapshot below.
+-            if !give && unsafe { chunk_matches(home, baseline) } {
+-                continue;
+-            }
++            let diff_off = if !give {
++                match unsafe { first_diff_block(home, baseline) } {
++                    None => continue,
++                    Some(off) => off,
++                }
++            } else {
++                0
++            };
++            let start_word = diff_off / 8;
++            let tail_bytes = CHUNK - diff_off;
+             let was = saved.unwrap_or_else(|| {
+-                // SAFETY: the same CHUNK bytes are readable.
+-                unsafe { read_chunk(copy, &mut agreed) };
++                // SAFETY: `[diff_off..CHUNK]` is readable.
++                unsafe {
++                    std::ptr::copy_nonoverlapping(
++                        copy.add(diff_off),
++                        agreed.as_mut_ptr().cast::<u8>().add(diff_off),
++                        tail_bytes,
++                    );
++                }
+                 &mut agreed
+             });
+             // SAFETY: as above. The guest may have written since the fast comparison.
+-            unsafe { read_chunk(home, &mut now) };
+-            if now != *was {
++            unsafe {
++                std::ptr::copy_nonoverlapping(
++                    home.add(diff_off),
++                    now.as_mut_ptr().cast::<u8>().add(diff_off),
++                    tail_bytes,
++                );
++            }
++            if now[start_word..] != was[start_word..] {
+                 runs.add(chunk);
+-                for (i, (word, was)) in now.iter().zip(was.iter_mut()).enumerate() {
++                for (i, (word, was)) in now[start_word..]
++                    .iter()
++                    .zip(was[start_word..].iter_mut())
++                    .enumerate()
++                {
+                     if word != was {
++                        let word_idx = start_word + i;
+                         // SAFETY: the word lies in the copy's first bytes, the length of the
+                         // pages, 8-aligned as the copy is.
+-                        let to = unsafe { self.copy.as_ptr().add(at + 8 * i) };
++                        let to = unsafe { self.copy.as_ptr().add(at + 8 * word_idx) };
+                         // SAFETY: as above.
+                         written += unsafe { store(to, *word, *was, None) };
+                         *was = *word;
+@@ -2367,12 +2396,13 @@ impl Runs {
+ }
+ 
+ /// Compares a `CHUNK` at `from` directly against `was` without copying to a stack buffer.
+-/// Returns `true` if all `CHUNK` bytes match; `false` as soon as a difference is observed.
++/// Returns the 64-byte-aligned offset of the first differing block in `CHUNK` bytes,
++/// or `None` if all `CHUNK` bytes match.
+ ///
+ /// # Safety
+ ///
+ /// Both pointers are readable for `CHUNK` bytes.
+-unsafe fn chunk_matches(from: *const u8, b: *const u8) -> bool {
++unsafe fn first_diff_block(from: *const u8, b: *const u8) -> Option<usize> {
+     #[cfg(target_arch = "aarch64")]
+     {
+         use std::arch::aarch64::{veorq_u8, vld1q_u8, vmaxvq_u32, vorrq_u8, vreinterpretq_u32_u8};
+@@ -2387,12 +2417,12 @@ unsafe fn chunk_matches(from: *const u8, b: *const u8) -> bool {
+                 let d3 = veorq_u8(vld1q_u8(from.add(off + 48)), vld1q_u8(b.add(off + 48)));
+                 let any = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
+                 if vmaxvq_u32(vreinterpretq_u32_u8(any)) != 0 {
+-                    return false;
++                    return Some(off);
+                 }
+             }
+             off += 64;
+         }
+-        true
++        None
+     }
+     #[cfg(not(target_arch = "aarch64"))]
+     {
+@@ -2401,13 +2431,22 @@ unsafe fn chunk_matches(from: *const u8, b: *const u8) -> bool {
+         for i in 0..WORDS {
+             // SAFETY: both ranges hold CHUNK = WORDS * 8 readable bytes.
+             if unsafe { src.add(i).read_unaligned() != other.add(i).read_unaligned() } {
+-                return false;
++                return Some((i * 8) & !63);
+             }
+         }
+-        true
++        None
+     }
+ }
+ 
++/// Returns `true` if all `CHUNK` bytes match; `false` as soon as a difference is observed.
++///
++/// # Safety
++///
++/// Both pointers are readable for `CHUNK` bytes.
++unsafe fn chunk_matches(from: *const u8, b: *const u8) -> bool {
++    unsafe { first_diff_block(from, b).is_none() }
++}
++
+ /// The chunk at `from` read into `into` with a raw copy, as memory others write at any time is
+ /// read.
+ ///
+@@ -3810,8 +3849,14 @@ mod tests {
+                 !unsafe { chunk_matches(buf.as_ptr(), was.as_ptr().cast()) },
+                 "missed diff at byte {pos}"
+             );
++            assert_eq!(
++                unsafe { first_diff_block(buf.as_ptr(), was.as_ptr().cast()) },
++                Some(pos & !63),
++                "wrong diff block for byte {pos}"
++            );
+             buf[pos] ^= 1;
+         }
++        assert_eq!(unsafe { first_diff_block(buf.as_ptr(), was.as_ptr().cast()) }, None);
+         assert!(unsafe { chunk_matches(buf.as_ptr(), was.as_ptr().cast()) });
+     }
+ 
