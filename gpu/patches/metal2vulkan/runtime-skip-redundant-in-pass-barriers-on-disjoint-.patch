@@ -1,0 +1,420 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 08:01:31 +0700
+Subject: [PATCH] runtime: skip redundant in-pass barriers on disjoint
+ attachment reads
+
+Track per-attachment scissor hazard cells in Building (zero stack growth on RenderCommandEncoder) and check overlapping color slots and scissor cells in in_place_ordered before emitting BY_REGION in-pass barriers. Disjoint-scissor or distinct-color input-attachment reads after the first read no longer flush the tile pipeline, while preserving first-read barriers, memory barriers, unbound/memory writes, and multi-layer/MSAA conservative barriers.
+
+Upstream-Status: Pending
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |  19 ++
+ crates/metal2vulkan-runtime/src/render.rs     |  15 ++
+ .../src/render_encoder.rs                     | 223 +++++++++++++++---
+ 3 files changed, 222 insertions(+), 35 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index d8788d8ff9c0c94d21ded671f6b7841c8bb397b9..e5a459039cc77ba92da560ec9459d7f903d7ada0 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -390,6 +390,24 @@ pub(crate) struct Building {
+     /// Subresources of non-aliased, non-buffer textures whose shadow image is known to match the
+     /// attachment image at this point in the command buffer, keyed by `hazard_id`.
+     shadow_clean: Vec<(u32, Vec<crate::shadow::Area>)>,
++    /// Scissor cells written per colour attachment since the last in-pass barrier.
++    pub(crate) in_place_hazards: InPlaceHazards,
++}
++
++/// Scissor cells written per colour attachment since the last in-pass barrier, stored in
++/// [`Building`] so [`crate::RenderCommandEncoder`] stays within its move-size bound.
++#[derive(Default)]
++pub(crate) struct InPlaceHazards {
++    pub(crate) pixel: [u32; crate::pass::MAX_COLOR_ATTACHMENTS],
++    pub(crate) unflagged: [u32; crate::pass::MAX_COLOR_ATTACHMENTS],
++}
++
++impl InPlaceHazards {
++    /// Clears all recorded per-colour hazard cells for a fresh pass or after a barrier.
++    pub(crate) fn clear(&mut self) {
++        self.pixel = [0; crate::pass::MAX_COLOR_ATTACHMENTS];
++        self.unflagged = [0; crate::pass::MAX_COLOR_ATTACHMENTS];
++    }
+ }
+ 
+ /// For the device tests: one thing a command buffer recorded that bears on the attachment feedback
+@@ -729,6 +747,7 @@ impl CommandBuffer {
+                         presents: Vec::new(),
+                         marks: None,
+                         shadow_clean: Vec::new(),
++                        in_place_hazards: InPlaceHazards::default(),
+                     })),
+                     ended: None,
+                     times: Times::default(),
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index f120d0e4a39d11c88422627b84d2cfed12dcf30d..352604820140ab2a7e787a4117d5593b03a5dc46 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3068,6 +3068,21 @@ impl RenderCompiled {
+         }
+     }
+ 
++    /// Bitmask of Metal colour attachment slots (`0..MAX_COLOR_ATTACHMENTS`) with a non-empty
++    /// Vulkan write mask in the active form's blend state, or `0` if rasterizer discard is enabled.
++    pub(crate) fn write_color_mask(&self, inputs: bool) -> u8 {
++        if self.discards() {
++            return 0;
++        }
++        (self.blends_of(inputs).iter())
++            .take(crate::pass::MAX_COLOR_ATTACHMENTS)
++            .enumerate()
++            .fold(0, |mask, (i, state)| match state.color_write_mask.is_empty() {
++                true => mask,
++                false => mask | (1 << i),
++            })
++    }
++
+     /// Whether a draw with `tables` bound runs the words twin: where a stage declares
+     /// `SpecKey::TexelBufferWords`, a texture buffer held as words bound at a texture buffer slot
+     /// a function declares, or, where one reaches a texture buffer through a handle, a live texture
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7f217a22139d03c2f61f9337e2ea6ced260ec199..4348ff264846fedf79e4028ef415dffb2e29b466 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1089,10 +1089,6 @@ pub struct RenderCommandEncoder {
+     /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
+     /// after an ordinary draw or mid-pass restart.
+     in_place_first_pending: bool,
+-    /// Draws since the pass's last in-pass barrier whose pipeline reads no input attachment, so
+-    /// that it has no rasterization-order flag (`crate::render`): with the feature, it is their
+-    /// writes alone that a later draw's read in place needs the barrier for.
+-    in_place_unflagged: bool,
+     /// Scissor cells an ordinary draw may have written since the last split restart.
+     /// Until the first split, every cell requires a restart.
+     fetch_hazards: u32,
+@@ -1163,6 +1159,7 @@ impl CommandBuffer {
+                     positions: pass.positions.is_some(),
+                     ..Raster::default()
+                 };
++                building.in_place_hazards.clear();
+                 Ok(RenderCommandEncoder {
+                     command_buffer: self.clone(),
+                     core,
+@@ -1226,7 +1223,6 @@ impl CommandBuffer {
+                     in_place: InPlace::default(),
+                     pixel_owed: false,
+                     in_place_first_pending: true,
+-                    in_place_unflagged: false,
+                     fetch_hazards: FETCH_RESTART,
+                     fetch_colors: 0,
+                     fetch_tail: false,
+@@ -3245,12 +3241,13 @@ impl RenderCommandEncoder {
+         Ok(())
+     }
+ 
+-    /// Before a draw that reads in place (`self.in_place`), through input attachments: the barrier
+-    /// owed, by region ([`pixel_ordered`](Self::pixel_ordered)). Counted in
+-    /// [`Metrics::attachment_in_place_reads`](crate::Metrics::attachment_in_place_reads).
++    /// Before a draw that reads in place (`self.in_place`), through input attachments: records the
++    /// by-region barrier ([`pixel_ordered`](Self::pixel_ordered)) only when a load, explicit
++    /// memory barrier, or earlier overlapping draw write to a read colour slot is pending. Counted
++    /// in [`Metrics::attachment_in_place_reads`](crate::Metrics::attachment_in_place_reads).
+     ///
+     /// Err: as [`pixel_ordered`](Self::pixel_ordered).
+-    fn in_place_ordered(&mut self) -> Result<(), Error> {
++    fn in_place_ordered(&mut self, read_colors: u8, read_cells: u32) -> Result<(), Error> {
+         // Even after an ordinary draw or a restart make the load visible to the first
+         // input read. Rasterization order covers the later input reads in this subpass, except
+         // after draws whose pipeline carries no rasterization-order flag (a fragment function
+@@ -3258,13 +3255,28 @@ impl RenderCommandEncoder {
+         // Where every pipeline of the ordered subpass takes the rasterization-order flag
+         // (`Core::raster_order_all`) no draw is unflagged, so only the first read pays one: a
+         // Mali-G925 without it shows streaks in a video layer read in place (Douyin).
+-        self.pixel_owed = self.in_place_first_pending
+-            // Qualcomm's two-subpass path also needs the by-region barrier between reads.
+-            || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses))
+-            || (self.in_place_unflagged && self.core.raster_order);
++        // Qualcomm's two-subpass path also needs the by-region barrier between overlapping reads.
++        let owed = {
++            let hazards = &self
++                .building
++                .as_ref()
++                .expect("encoder holds its building state while open")
++                .in_place_hazards;
++            needs_in_place_barrier(
++                self.in_place_first_pending,
++                self.pixel_owed,
++                self.core.raster_order,
++                self.core.adreno_two_subpasses,
++                self.pixel_regions(),
++                read_colors,
++                read_cells,
++                &hazards.pixel,
++                &hazards.unflagged,
++            )
++        };
++        self.pixel_owed = owed;
+         self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
+         self.in_place_first_pending = false;
+-        self.in_place_unflagged = false;
+         self.building().count(Metric::AttachmentInPlaceReads);
+         Ok(())
+     }
+@@ -3341,6 +3353,7 @@ impl RenderCommandEncoder {
+         unsafe { core.device.cmd_pipeline_barrier2(self.command, &dependency) };
+         building.count(Metric::OtherBarriers);
+         building.count(Metric::InPassBarriers);
++        building.in_place_hazards.clear();
+         self.pixel_owed = false;
+         Ok(())
+     }
+@@ -3457,12 +3470,10 @@ impl RenderCommandEncoder {
+     /// Ends the rendering, records one global memory barrier and begins the rendering again: the
+     /// encoder's draws so far are ordered before its later ones.
+     fn ordered(&mut self) -> Result<(), Error> {
+-        (
+-            self.drew,
+-            self.owed,
+-            self.pixel_owed,
+-            self.in_place_unflagged,
+-        ) = (false, false, false, false);
++        self.drew = false;
++        self.owed = false;
++        self.pixel_owed = false;
++        self.building().in_place_hazards.clear();
+         self.interrupt(false, |building, _| {
+             let command = building.ordered_command()?;
+             building.barrier(command, Reach::Commands, Metric::OtherBarriers);
+@@ -3529,12 +3540,10 @@ impl RenderCommandEncoder {
+         self.declared.held |= held;
+         self.moved.extend(moves.into_iter().map(|m| m.moved));
+         self.push_filled = false;
+-        (
+-            self.drew,
+-            self.owed,
+-            self.pixel_owed,
+-            self.in_place_unflagged,
+-        ) = (false, false, false, false);
++        self.drew = false;
++        self.owed = false;
++        self.pixel_owed = false;
++        self.building().in_place_hazards.clear();
+         self.interrupt(false, |building, core| {
+             let command = building.ordered_command()?;
+             let memory = [memory_barrier(Reach::Commands)];
+@@ -4848,8 +4857,13 @@ impl RenderCommandEncoder {
+                 && (draws.in_place_colors != 0 || !draws.in_place_textures.is_empty())))
+             && self.drew
+         {
+-            self.pixel_owed = true;
+             self.owed |= !self.pixel_regions();
++            // On `feedback_loop` (`!own_inputs`) or non-region passes, keep conservative barrier owed;
++            // `own_inputs` single-layer single-sample passes check per-colour `pixel_hazards` in
++            // `in_place_ordered`.
++            if !self.own_inputs() || !self.pixel_regions() {
++                self.pixel_owed = true;
++            }
+             let colors = &self.pass.colors;
+             for shadowed in &mut self.shadowed {
+                 if draws
+@@ -5020,6 +5034,10 @@ impl RenderCommandEncoder {
+             || (patch_buffers.iter().flatten()).any(|buffer| buffer.managed_overs().is_some())
+             || overs;
+         let [patch_indices, control_points] = patch_buffers;
++        let draw_cells = if hidden { 0 } else { self.scissor_cells() };
++        let pixel_regions = self.pixel_regions();
++        let write_color_mask = compiled.write_color_mask(own_inputs);
++        let in_place_colors_mask = draws.in_place_colors;
+         let read = [index_buffer, arguments, patch_indices, control_points];
+         self.vertex_waits(commands, read)?;
+         self.draw_aliases()?;
+@@ -5030,6 +5048,16 @@ impl RenderCommandEncoder {
+                 self.overs_after(commands);
+             }
+         }
++        // Recompute `read_colors` after `draw_reaches`, which populates `self.in_place`.
++        let mut read_colors = self.in_place.colors;
++        for &(_, color) in &self.in_place.slots {
++            if (color as usize) < crate::pass::MAX_COLOR_ATTACHMENTS {
++                read_colors |= 1 << color;
++            }
++        }
++        if inputs && in_place_colors {
++            read_colors |= in_place_colors_mask;
++        }
+         // The first input-attachment barrier belongs to the subpass, after the load.
+         self.rendering()?;
+         if self.in_place.reads() || (inputs && in_place_colors) {
+@@ -5037,7 +5065,7 @@ impl RenderCommandEncoder {
+                 // A coherent tile-image read is already ordered after earlier colour writes.
+                 self.building().count(Metric::AttachmentInPlaceReads);
+             } else {
+-                self.in_place_ordered()?;
++                self.in_place_ordered(read_colors, draw_cells)?;
+             }
+         }
+         if inputs {
+@@ -5156,11 +5184,37 @@ impl RenderCommandEncoder {
+             building.unseen.memory();
+         }
+         (self.drew, self.pass_drew, self.drew_here) = (true, true, true);
+-        // A pipeline that reads no input attachment takes no rasterization-order flag
+-        // (`crate::render`) unless every pipeline of an ordered subpass takes it
+-        // (`Core::raster_order_all`); a later read of what an unflagged one wrote pays the
+-        // in-pass barrier.
+-        self.in_place_unflagged |= own_inputs && !inputs && !self.core.raster_order_all;
++        // Record scissor cells written per colour slot (or all slots/cells on unbound/memory writes
++        // or non-region passes) so later in-place reads skip redundant in-pass barriers when no
++        // read pixel overlaps an earlier write. A pipeline that reads no input attachment takes no
++        // rasterization-order flag (`crate::render`) unless every pipeline of an ordered subpass
++        // takes it (`Core::raster_order_all`).
++        if !discards || commands {
++            let unflagged = own_inputs && !inputs && !self.core.raster_order_all;
++            let cells = if !pixel_regions || writes_memory || commands {
++                FETCH_RESTART
++            } else {
++                draw_cells
++            };
++            if cells != 0 {
++                let hazards = &mut building.in_place_hazards;
++                let mut mask = if writes_memory || commands {
++                    u8::MAX
++                } else {
++                    write_color_mask
++                };
++                while mask != 0 {
++                    let c = mask.trailing_zeros() as usize;
++                    mask &= mask - 1;
++                    if c < crate::pass::MAX_COLOR_ATTACHMENTS {
++                        hazards.pixel[c] |= cells;
++                        if unflagged {
++                            hazards.unflagged[c] |= cells;
++                        }
++                    }
++                }
++            }
++        }
+         if separate_fetches {
+             self.fetch_colors = fetch_colors;
+         }
+@@ -6735,7 +6789,7 @@ impl RenderCommandEncoder {
+         self.pixel_owed = false;
+         self.wrote = false;
+         self.in_place_first_pending = true;
+-        self.in_place_unflagged = false;
++        self.building().in_place_hazards.clear();
+         (self.drew_here, self.fetch_hazards, self.fetch_tail) = (false, FETCH_RESTART, false);
+         self.inputs_bound = false;
+         self.dirty = ALL;
+@@ -6824,7 +6878,7 @@ impl RenderCommandEncoder {
+         unsafe { self.pass.begin(&core.device, self.command, true) };
+         self.wrote = false;
+         self.in_place_first_pending = true;
+-        self.in_place_unflagged = false;
++        self.building().in_place_hazards.clear();
+         (self.drew_here, self.fetch_hazards, self.fetch_tail) = (false, FETCH_RESTART, false);
+         recorded
+     }
+@@ -7888,3 +7942,102 @@ mod scissor_tests {
+         }
+     }
+ }
++
++/// Returns whether a draw reading in-place colour attachments `read_colors` within `read_cells`
++/// needs an in-pass `BY_REGION` barrier before executing.
++#[allow(clippy::too_many_arguments)]
++fn needs_in_place_barrier(
++    in_place_first_pending: bool,
++    explicit_pixel_owed: bool,
++    raster_order: bool,
++    adreno_two_subpasses: bool,
++    pixel_regions: bool,
++    read_colors: u8,
++    read_cells: u32,
++    pixel_hazards: &[u32; crate::pass::MAX_COLOR_ATTACHMENTS],
++    unflagged_hazards: &[u32; crate::pass::MAX_COLOR_ATTACHMENTS],
++) -> bool {
++    if in_place_first_pending || explicit_pixel_owed {
++        return true;
++    }
++    if read_colors == 0 {
++        return false;
++    }
++    let query = if pixel_regions {
++        read_cells
++    } else {
++        FETCH_RESTART
++    };
++    let mut mask = read_colors;
++    let mut any_overlap = false;
++    let mut unflagged_overlap = false;
++    while mask != 0 {
++        let c = mask.trailing_zeros() as usize;
++        mask &= mask - 1;
++        if (pixel_hazards[c] & query) != 0 {
++            any_overlap = true;
++        }
++        if (unflagged_hazards[c] & query) != 0 {
++            unflagged_overlap = true;
++        }
++    }
++    (any_overlap && (!raster_order || adreno_two_subpasses))
++        || (unflagged_overlap && raster_order)
++}
++
++#[cfg(test)]
++mod in_place_barrier_tests {
++    use super::needs_in_place_barrier;
++    use crate::pass::MAX_COLOR_ATTACHMENTS;
++
++    #[test]
++    fn skips_redundant_barriers_for_disjoint_scissors_and_colors() {
++        let empty = [0u32; MAX_COLOR_ATTACHMENTS];
++        // First read of rendering always pays barrier.
++        assert!(needs_in_place_barrier(
++            true, false, true, true, true, 0b1, 0b0010, &empty, &empty
++        ));
++        // Explicit barrier/fetch split always pays barrier.
++        assert!(needs_in_place_barrier(
++            false, true, true, true, true, 0b1, 0b0010, &empty, &empty
++        ));
++
++        // Draw 0 wrote color 0 in cell 0b0001. Disjoint read in cell 0b0010 needs no barrier even
++        // on adreno_two_subpasses (or !raster_order).
++        let mut haz = [0u32; MAX_COLOR_ATTACHMENTS];
++        haz[0] = 0b0001;
++        assert!(!needs_in_place_barrier(
++            false, false, true, true, true, 0b1, 0b0010, &haz, &haz
++        ));
++        assert!(!needs_in_place_barrier(
++            false, false, false, false, true, 0b1, 0b0010, &haz, &haz
++        ));
++
++        // Different color attachment (reads color 1 while only color 0 was written) needs no barrier
++        // even with identical overlapping scissor cells.
++        assert!(!needs_in_place_barrier(
++            false, false, true, true, true, 0b10, 0b0001, &haz, &haz
++        ));
++
++        // Overlapping scissor + overlapping color triggers barrier on !raster_order or
++        // adreno_two_subpasses, and on raster_order only if unflagged wrote that cell+color.
++        assert!(needs_in_place_barrier(
++            false, false, true, true, true, 0b1, 0b0001, &haz, &empty
++        ));
++        assert!(needs_in_place_barrier(
++            false, false, false, false, true, 0b1, 0b0001, &haz, &empty
++        ));
++        assert!(!needs_in_place_barrier(
++            false, false, true, false, true, 0b1, 0b0001, &haz, &empty
++        ));
++        assert!(needs_in_place_barrier(
++            false, false, true, false, true, 0b1, 0b0001, &haz, &haz
++        ));
++
++        // Non-pixel-regions (layered/MSAA) ignores disjoint scissors and requires barrier whenever
++        // a read color was previously written.
++        assert!(needs_in_place_barrier(
++            false, false, true, true, false, 0b1, 0b0010, &haz, &empty
++        ));
++    }
++}
