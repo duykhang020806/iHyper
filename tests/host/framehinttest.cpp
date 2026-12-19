@@ -1572,37 +1572,55 @@ void test_guest_prioritizes_springboard_without_starving_apps() {
         "newest SpringBoard stays protected past 128-guest roster limit");
 }
 
-// When the panel drops from 120 Hz to 60 Hz mid-spike, keep the tighter ADPF target until a frame
-// finishes within the new refresh period; relax immediately for idle or smooth 60 fps frames, and
-// tighten immediately on 60 Hz -> 120 Hz.
+// When the panel drops from 120 Hz to 60 Hz mid-spike (including sustained thermal/power caps),
+// both host and guest sessions immediately respect the capped target. A one-shot workload-increase
+// hint is emitted only on the relaxing frame while over budget, never repeated on subsequent
+// over-budget frames. Closing and recreating the guest session resets guest_target_ns_ so the new
+// session inherits the live display target rather than a stale target.
 void test_target_held_on_spike_relaxed_when_caught_up() {
   Fake fake;
   g = &fake;
   fake.threads = {101};
-  FrameHint hint(seam_say, test_seams(), &fake);
-  // Start at 120 Hz (8.33 ms period -> 6.25 ms target).
-  hint.report(4000000, 8333332);
-  check(fake.targets == std::vector<int64_t>({6249999}), "initial 120 Hz target");
-  // Drop to 60 Hz (16.67 ms) during a 40 ms spike: keep the tighter 6.25 ms target.
-  hint.report(40000000, 16666665);
-  check(fake.targets.size() == 1, "target stays tight while frame exceeds new 60 Hz period");
-  // Smooth 60 fps frame (9 ms <= 16.67 ms): relax immediately so 60 fps does not stay boosted.
-  hint.report(9000000, 16666665);
-  check(fake.targets == std::vector<int64_t>({6249999, 12499998}),
-        "target relaxes once frames fit within the 60 Hz period");
-  // Switch back to 120 Hz during a spike: tighten immediately.
-  hint.report(30000000, 8333332);
-  check(fake.targets == std::vector<int64_t>({6249999, 12499998, 6249999}),
-        "tightening to 120 Hz applies immediately even during a spike");
-
-  // A newly created guest session on a slow (30 Hz) display receives the display's initial target
-  // even if the first frame exceeds the period, instead of staying pinned to the host's 120 Hz
-  // target.
   fake.guests[500] = "app";
+  FrameHint hint(seam_say, test_seams(), &fake);
   hint.add_guest(500);
+  // Start at 120 Hz (8.33 ms period -> 6.25 ms target) on both host and guest sessions.
+  hint.report(4000000, 8333332);
+  check(fake.targets == std::vector<int64_t>({6249999, 6249999}),
+        "initial 120 Hz target applied to host and guest");
+  fake.workload_increases.clear();
+
+  // Sustained 60 Hz cap with repeated 20 ms over-budget frames: BOTH sessions immediately relax to
+  // 12.50 ms; only the transition frame emits a one-shot idroid-refresh-drop notification.
+  hint.report(20000000, 16666665);
+  check(fake.targets == std::vector<int64_t>({6249999, 6249999, 12499998, 12499998}),
+        "both sessions immediately respect 60 Hz cap even during a spike");
+  check(fake.workload_increases.size() == 2 &&
+            fake.workload_increases[0].name == "idroid-refresh-drop" &&
+            fake.workload_increases[1].name == "idroid-refresh-drop",
+        "refresh drop mid-spike notifies both sessions once");
+
+  hint.report(20000000, 16666665);
+  check(fake.targets.size() == 4, "sustained 60 Hz cap does not churn target updates");
+  check(fake.workload_increases.size() == 2,
+        "subsequent over-budget frames under sustained 60 Hz cap do not repeat workload increase");
+
+  // Switch back to 120 Hz during a spike: tighten immediately on both sessions.
+  hint.report(30000000, 8333332);
+  check(fake.targets.size() == 6 && fake.targets[4] == 6249999 && fake.targets[5] == 6249999,
+        "tightening to 120 Hz applies immediately on both sessions even during a spike");
+
+  // Close guest session (all guest threads exit), then recreate it on a slow (30 Hz) display:
+  // the new guest session must not inherit the stale 120 Hz target.
+  fake.guests.clear();
+  fake.now_ns += 5000000000LL;
+  hint.report(4000000, 8333332);
+  fake.guests[501] = "app";
+  hint.add_guest(501);
+  fake.targets.clear();
   hint.report(40000000, 33333332);
-  check(fake.targets.back() == 24999999,
-        "initial guest target matches slow display period even during a spike");
+  check(fake.targets.size() == 2 && fake.targets[0] == 24999999 && fake.targets[1] == 24999999,
+        "recreated guest session starts at live 30 Hz target instead of stale 120 Hz target");
 }
 
 int main() {
