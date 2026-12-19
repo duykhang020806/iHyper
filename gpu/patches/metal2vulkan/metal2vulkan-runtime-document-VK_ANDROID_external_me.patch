@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 19:25:44 +0700
+Subject: [PATCH] metal2vulkan-runtime: document
+ VK_ANDROID_external_memory_android_hardware_buffer in README
+
+Satisfies tests::floor::the_readme_states_the_floor after adding the optional AndroidHardwareBuffer external-memory extension.
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ crates/metal2vulkan-runtime/README.md | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 53578e41af297ccc48b16b0304a40e24cefa6b40..ab22771f689298be1e55388c722c312519090ce3 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -8371,6 +8371,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_KHR_external_memory_fd` | device, where listed | importing a dma-buf by its fd, with the extension below, and exporting a block as an opaque fd or, with it, a dma-buf (`Device::new_exported_block`) |
+ | `VK_KHR_external_fence_fd` | device, where listed | exporting a submission fence as a `SYNC_FD` on Linux and Android so the completion thread sleeps on `poll` instead of timeline `WAIT_ANY` |
+ | `VK_EXT_external_memory_dma_buf` | device, where listed | importing a dma-buf (`Device::import_dma_buf`) or several behind one buffer (`Device::import_dma_bufs`), and exporting a block as one |
++| `VK_ANDROID_external_memory_android_hardware_buffer` | device, where listed | importing an Android `AHardwareBuffer` (`Device::import_android_hardware_buffer`, on Android) |
+ | `VK_KHR_external_memory_win32` | device, where listed | exporting a block as an NT handle (`Device::new_exported_block`) |
+ | `VK_EXT_queue_family_foreign` | device, where listed | the foreign queue family that a dma-buf export's ownership transfers name |
+ | `VK_KHR_external_semaphore_fd` | device, where listed | a surface's release point, a Linux sync file imported into a binary semaphore that a part's acquire waits for (`Surface::wait_for_release`, on Linux), where the device's binary semaphores import `VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT` |

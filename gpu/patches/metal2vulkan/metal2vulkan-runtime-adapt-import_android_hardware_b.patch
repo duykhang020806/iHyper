@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 21:56:20 +0700
+Subject: [PATCH] metal2vulkan-runtime: adapt import_android_hardware_buffer to
+ iDroid Own::Import
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ crates/metal2vulkan-runtime/src/import.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 5501728c303eeab2cf799576a9a4c9bc01384cb9..21bef6dbd841ff39745a007048fed7ee3143d212 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -850,7 +850,8 @@ impl Device {
+         let index = pick.trailing_zeros();
+         let alloc_size = properties.allocation_size.max(needs.size);
+         let mut import = vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(buffer.as_ptr());
+-        let mut flags = memory::payload_flags();
++        let mut flags =
++            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+         let info = vk::MemoryAllocateInfo::default()
+             .allocation_size(alloc_size)
+             .memory_type_index(index)
+@@ -859,6 +860,7 @@ impl Device {
+         let own = Own::Import {
+             handle,
+             memory_type: index,
++            vk_mapped: false,
+         };
+         // SAFETY: imports the caller's live AHardwareBuffer into a coherent type listed by both
+         // its query and the buffer's requirements.

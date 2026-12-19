@@ -64,3 +64,9 @@ surface_cache-parallelize-copied-and-carried-page-co.patch
 graphics-offload-wait_copies_into-to-surface_worker-.patch
 compile-size-compile-pool-adaptively-from-host-core-.patch
 surface_cache-raise-staging-spare-pool-from-2-to-4-p.patch
+pool-add-experimental-opt-in-AhbPool-for-AHardwareBu.patch
+pool-ahb_pool-add-diagnostic-counters-true-LRU-evict.patch
+pool-ahb_pool-add-adaptive-ghost-hit-idle-cap-and-pr.patch
+pool-ahb_pool-add-REIMS_VGPU_AHB_ZEROCOPY-env-gate-a.patch
+rt_platform-add-opt-in-Android-import_android_hardwa.patch
+reims-vgpu-wire-opt-in-AhbPool-probe-and-fix-HostMap.patch

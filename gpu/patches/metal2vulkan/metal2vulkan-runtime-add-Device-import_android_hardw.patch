@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 17:32:50 +0700
+Subject: [PATCH] metal2vulkan-runtime: add
+ Device::import_android_hardware_buffer
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ crates/metal2vulkan-runtime/src/floor.rs     |  1 +
+ crates/metal2vulkan-runtime/src/import.rs    | 95 ++++++++++++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs   |  2 +
+ crates/metal2vulkan/tests/api_signatures.tsv |  4 +-
+ 4 files changed, 101 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index f1affea99ed24dee9b2fb47f385a820d554a416c..fa3f570575d70ac795573453515891c469055ed2 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -90,6 +90,7 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
+     ash::khr::external_memory_fd::NAME,
+     ash::khr::external_fence_fd::NAME,
+     ash::ext::external_memory_dma_buf::NAME,
++    ash::android::external_memory_android_hardware_buffer::NAME,
+     ash::khr::external_memory_win32::NAME,
+     ash::ext::queue_family_foreign::NAME,
+     ash::khr::external_semaphore_fd::NAME,
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index ca411ff601705ba287c67f9af44d9ed5e8d3df0d..f00a866a661edf5facd2e5c2dbaba19f98e39c47 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -62,6 +62,8 @@ pub enum ImportHandle {
+     /// A Direct3D 11 texture by its NT handle (`D3d11Plane`, of `Device::import_d3d11_surface`,
+     /// on Windows).
+     D3d11Texture,
++    /// An Android `AHardwareBuffer` (`Device::import_android_hardware_buffer`, on Android).
++    AndroidHardwareBuffer,
+ }
+ 
+ impl ImportHandle {
+@@ -72,6 +74,9 @@ impl ImportHandle {
+             }
+             ImportHandle::HostMemory => vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+             ImportHandle::D3d11Texture => vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE,
++            ImportHandle::AndroidHardwareBuffer => {
++                vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID
++            }
+         }
+     }
+ }
+@@ -85,6 +90,10 @@ pub(crate) struct Imports {
+     /// the device's buffers import a dma-buf.
+     #[cfg(unix)]
+     pub(crate) dma_buf: Option<ash::khr::external_memory_fd::Device>,
++    /// `VK_ANDROID_external_memory_android_hardware_buffer`, where it is enabled and the device's
++    /// buffers import an `AHardwareBuffer`.
++    #[cfg(target_os = "android")]
++    pub(crate) ahb: Option<ash::android::external_memory_android_hardware_buffer::Device>,
+     /// The import over several dma-bufs' sparse binding, where the device was made with it
+     /// ([`binds_dma_bufs`]) and its granule holds ([`Sparse::new`]).
+     #[cfg(unix)]
+@@ -192,6 +201,10 @@ impl Imports {
+             && enabled(ash::ext::external_memory_dma_buf::NAME)
+             && importable(ImportHandle::DmaBuf))
+         .then(|| ash::khr::external_memory_fd::Device::new(instance, device));
++        #[cfg(target_os = "android")]
++        let ahb = (enabled(ash::android::external_memory_android_hardware_buffer::NAME)
++            && importable(ImportHandle::AndroidHardwareBuffer))
++        .then(|| ash::android::external_memory_android_hardware_buffer::Device::new(instance, device));
+         let coherent = (0u32..)
+             .zip(memory.memory_types_as_slice())
+             .filter(|(_, kind)| kind.property_flags.contains(COHERENT))
+@@ -217,6 +230,8 @@ impl Imports {
+             host,
+             #[cfg(unix)]
+             dma_buf,
++            #[cfg(target_os = "android")]
++            ahb,
+             #[cfg(unix)]
+             sparse: None,
+             coherent,
+@@ -758,6 +773,86 @@ impl Device {
+         }
+     }
+ 
++    /// No Metal counterpart: imports an Android `AHardwareBuffer` (`AHARDWAREBUFFER_FORMAT_BLOB`)
++    /// as a Shared block (`VK_ANDROID_external_memory_android_hardware_buffer`).
++    ///
++    /// Mirrors [`Device::import_dma_buf`]'s coherence and lifetime contract: requires a device
++    /// whose Shared memory type is host-coherent (returning [`Limit::ImportCoherence`] otherwise),
++    /// queries `vkGetAndroidHardwareBufferPropertiesANDROID`, selects a host-visible and
++    /// host-coherent memory type listed by both the hardware buffer and the runtime's buffer
++    /// requirements (preferring device-local types when offered), and imports it as a dedicated
++    /// buffer memory allocation.
++    ///
++    /// # Safety
++    ///
++    /// `buffer` must be a valid, live `AHardwareBuffer` pointer with at least `len` bytes. The
++    /// caller must retain a reference to `buffer` (e.g. via `AHardwareBuffer_acquire`) until
++    /// `release` runs after the runtime frees the imported memory and retires all referencing
++    /// command buffers.
++    #[cfg(target_os = "android")]
++    pub unsafe fn import_android_hardware_buffer(
++        &self,
++        buffer: NonNull<vk::AHardwareBuffer>,
++        len: u64,
++        release: Option<Box<dyn FnOnce() + Send>>,
++    ) -> Result<(Block, u32), Error> {
++        let core = self.core();
++        let handle = ImportHandle::AndroidHardwareBuffer;
++        if core.closed() {
++            return Err(Error::Quiesced);
++        }
++        check_len(core, handle, len)?;
++        let Some(ahb_ext) = &core.imports.ahb else {
++            return Err(Error::Limit(Limit::NoImport { handle }));
++        };
++        if core.coherence.is_some() {
++            return Err(Error::Limit(Limit::ImportCoherence { handle }));
++        }
++        let mut properties = vk::AndroidHardwareBufferPropertiesANDROID::default();
++        // SAFETY: the extension is enabled and the caller guarantees `buffer` is valid and live.
++        unsafe { ahb_ext.get_android_hardware_buffer_properties(buffer.as_ptr(), &mut properties) }
++            .map_err(Error::vulkan("vkGetAndroidHardwareBufferPropertiesANDROID"))?;
++        let needs = memory::import_requirements(core, len, handle.vk());
++        let candidates =
++            properties.memory_type_bits & needs.memory_type_bits & core.imports.coherent;
++        let preferred = candidates & core.imports.dma_buf_types.device_local;
++        let pick = if preferred != 0 {
++            preferred
++        } else {
++            candidates
++        };
++        if pick == 0 {
++            return Err(Error::Limit(Limit::ImportType {
++                handle,
++                offered: properties.memory_type_bits,
++                listed: needs.memory_type_bits,
++            }));
++        }
++        let index = pick.trailing_zeros();
++        let alloc_size = properties.allocation_size.max(needs.size);
++        let mut import = vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(buffer.as_ptr());
++        let mut flags = memory::payload_flags();
++        let info = vk::MemoryAllocateInfo::default()
++            .allocation_size(alloc_size)
++            .memory_type_index(index)
++            .push_next(&mut import)
++            .push_next(&mut flags);
++        let own = Own::Import {
++            handle,
++            memory_type: index,
++        };
++        // SAFETY: imports the caller's live AHardwareBuffer into a coherent type listed by both
++        // its query and the buffer's requirements.
++        match unsafe { memory::import(core, &info, handle.vk(), None, own) } {
++            Ok(memory) => {
++                let info = memory.info();
++                let block = memory::Block::imported(memory, Arc::clone(core), release);
++                Ok((Block::claim(core, info, block), index))
++            }
++            Err(ImportFailed::Before(error)) | Err(ImportFailed::After(error)) => Err(error),
++        }
++    }
++
+     /// No Metal counterpart: what [`Device::import_dma_bufs`] cuts at. Each dma-buf's length,
+     /// and so its offset in the block, is a multiple of it: the alignment in which the device binds
+     /// a sparse buffer's memory, rounded up to the host's page (64 KiB on RADV of Mesa 26.2.6, 4
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index bffb1de1803195357c9261feab154eafbb2378a3..921708f2ba89069d436cbe353fed99408f7d28ed 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3682,6 +3682,8 @@ fn memory_cause(own: Own) -> OverCause {
+             ImportHandle::DmaBufs => OverCause::DmaBufs,
+             // A Direct3D 11 texture's import is dedicated to its image.
+             ImportHandle::D3d11Texture => OverCause::Dedicated,
++            // An Android AHardwareBuffer import is dedicated to its buffer or image.
++            ImportHandle::AndroidHardwareBuffer => OverCause::Dedicated,
+         },
+         #[cfg(unix)]
+         Own::Sparse { .. } | Own::Chunk => OverCause::DmaBufs,
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 8dd6f7428c02a921a879e8b5463b91cc02de0f11..a03cc672a0287c2e897f332bc6372db3cd64f8d9 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -506,7 +506,7 @@ const-value	metal2vulkan-runtime::floor::INDIRECT_COMMANDS	&[crate::dgc::NAME, a
+ const-value	metal2vulkan-runtime::floor::INSTANCE_EXTENSIONS	&[ash::khr::surface::NAME]
+ const-value	metal2vulkan-runtime::floor::MAINTENANCE8	c"VK_KHR_maintenance8"
+ const-value	metal2vulkan-runtime::floor::MESH_EXTENSIONS	&[ash::ext::mesh_shader::NAME]
+-const-value	metal2vulkan-runtime::floor::OPTIONAL_EXTENSIONS	&[ash::ext::robustness2::NAME, ash::khr::shader_maximal_reconvergence::NAME, ash::khr::shader_subgroup_uniform_control_flow::NAME, ash::khr::shader_quad_control::NAME, ash::ext::fragment_shader_interlock::NAME, ash::ext::shader_stencil_export::NAME, ash::khr::portability_subset::NAME, ash::khr::vertex_attribute_divisor::NAME, ash::ext::vertex_attribute_divisor::NAME, ash::ext::external_memory_host::NAME, ash::khr::external_memory_fd::NAME, ash::khr::external_fence_fd::NAME, ash::ext::external_memory_dma_buf::NAME, ash::khr::external_memory_win32::NAME, ash::ext::queue_family_foreign::NAME, ash::khr::external_semaphore_fd::NAME, ash::ext::image_drm_format_modifier::NAME, ash::nv::linear_color_attachment::NAME, ash::ext::device_fault::NAME, ash::ext::pipeline_robustness::NAME, MAINTENANCE8, ash::ext::extended_dynamic_state::NAME, ash::ext::sample_locations::NAME]
++const-value	metal2vulkan-runtime::floor::OPTIONAL_EXTENSIONS	&[ash::ext::robustness2::NAME, ash::khr::shader_maximal_reconvergence::NAME, ash::khr::shader_subgroup_uniform_control_flow::NAME, ash::khr::shader_quad_control::NAME, ash::ext::fragment_shader_interlock::NAME, ash::ext::shader_stencil_export::NAME, ash::khr::portability_subset::NAME, ash::khr::vertex_attribute_divisor::NAME, ash::ext::vertex_attribute_divisor::NAME, ash::ext::external_memory_host::NAME, ash::khr::external_memory_fd::NAME, ash::khr::external_fence_fd::NAME, ash::ext::external_memory_dma_buf::NAME, ash::android::external_memory_android_hardware_buffer::NAME, ash::khr::external_memory_win32::NAME, ash::ext::queue_family_foreign::NAME, ash::khr::external_semaphore_fd::NAME, ash::ext::image_drm_format_modifier::NAME, ash::nv::linear_color_attachment::NAME, ash::ext::device_fault::NAME, ash::ext::pipeline_robustness::NAME, MAINTENANCE8, ash::ext::extended_dynamic_state::NAME, ash::ext::sample_locations::NAME]
+ const-value	metal2vulkan-runtime::floor::OPTIONAL_INSTANCE_EXTENSIONS	&[ash::khr::portability_enumeration::NAME]
+ const-value	metal2vulkan-runtime::floor::PIPELINE_LIBRARY_EXTENSIONS	&[ash::khr::pipeline_library::NAME, ash::ext::graphics_pipeline_library::NAME]
+ const-value	metal2vulkan-runtime::floor::RASTER_ORDER_EXTENSIONS	&[ash::ext::rasterization_order_attachment_access::NAME]
+@@ -6380,6 +6380,7 @@ method	metal2vulkan-runtime::Device::grant_indices	pub fn grant_indices(&self, c
+ method	metal2vulkan-runtime::Device::has_unified_memory	pub fn has_unified_memory(&self) -> bool
+ method	metal2vulkan-runtime::Device::heap_buffer_size_and_align	pub fn heap_buffer_size_and_align(&self, length: u64, _options: u64) -> SizeAndAlign
+ method	metal2vulkan-runtime::Device::heap_texture_size_and_align	pub fn heap_texture_size_and_align(&self, descriptor: &TextureDescriptor) -> Result<SizeAndAlign, Error>
++method	metal2vulkan-runtime::Device::import_android_hardware_buffer	#[cfg(target_os = "android")] pub unsafe fn import_android_hardware_buffer(&self, buffer: NonNull<vk::AHardwareBuffer>, len: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
+ method	metal2vulkan-runtime::Device::import_d3d11_surface	pub fn import_d3d11_surface(&self, planes: &[D3d11Plane<'_>]) -> Result<Surface, Error>
+ method	metal2vulkan-runtime::Device::import_dma_buf	#[cfg(unix)] pub fn import_dma_buf(&self, fd: std::os::fd::OwnedFd, len: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
+ method	metal2vulkan-runtime::Device::import_dma_bufs	#[cfg(unix)] pub fn import_dma_bufs(&self, chunks: Vec<(std::os::fd::OwnedFd, u64)>, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
+@@ -8911,6 +8912,7 @@ variant	metal2vulkan-runtime::Gap::TextureView	TextureView { kind: TextureViewKi
+ variant	metal2vulkan-runtime::Gap::TiledSurfaceBuffer	TiledSurfaceBuffer { modifier: u64 }
+ variant	metal2vulkan-runtime::Gap::TwoPlaneUse	TwoPlaneUse { cause: TwoPlaneGap }
+ variant	metal2vulkan-runtime::Gap::YCbCrPlanes	YCbCrPlanes { pixel_format: PixelFormat, cause: YCbCrPlanesGap }
++variant	metal2vulkan-runtime::ImportHandle::AndroidHardwareBuffer	AndroidHardwareBuffer
+ variant	metal2vulkan-runtime::ImportHandle::D3d11Texture	D3d11Texture
+ variant	metal2vulkan-runtime::ImportHandle::DmaBuf	DmaBuf
+ variant	metal2vulkan-runtime::ImportHandle::DmaBufs	DmaBufs

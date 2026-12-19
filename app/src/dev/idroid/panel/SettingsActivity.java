@@ -1503,6 +1503,10 @@ public final class SettingsActivity extends Activity {
                 ui.row(gpu, getString(R.string.settings_turnip_mode),
                         getString(R.string.settings_turnip_detail, getString(mode.label)),
                         R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
+            ui.switchRow(gpu, getString(R.string.settings_ahb_zerocopy),
+                    getString(R.string.settings_ahb_zerocopy_detail),
+                    Gpu.ahbZeroCopy(this),
+                    (button, checked) -> Gpu.setAhbZeroCopy(this, checked));
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
     }

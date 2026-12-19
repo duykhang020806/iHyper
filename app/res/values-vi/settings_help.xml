@@ -7,4 +7,6 @@
     <string name="settings_refresh_help">Tự động theo tần số quét mà Android cho phép. Giới hạn 60 Hz hoặc 30 Hz giúp tiết kiệm pin nhưng chuyển động có thể kém mượt hơn. Thay đổi có hiệu lực ở lần khởi động hệ thống khách tiếp theo.</string>
     <string name="settings_turnip_help">Cài đặt này chỉ áp dụng khi iDroid dùng trình điều khiển đồ họa Turnip. Nếu thấy chấm đen hoặc hình ảnh bị lỗi, hãy chọn An toàn (Tắt UBWC) và khởi động lại hệ thống khách.</string>
     <string name="settings_logs_help">Chạm Chia sẻ nhật ký để tạo tệp ZIP trên thiết bị và chọn nơi chia sẻ. Tệp có thể chứa thông tin thiết bị, tên tệp và báo cáo lỗi. Hãy kiểm tra thông tin cá nhân trước khi đăng công khai. Tệp ZIP có thể kèm 64 KiB cuối của nhật ký lần khởi động trước.</string>
+    <string name="settings_ahb_zerocopy">AHardwareBuffer Zero-Copy (Thử nghiệm)</string>
+    <string name="settings_ahb_zerocopy_detail">Bật/tắt thử nghiệm pool AHardwareBuffer (mặc định tắt). Giữ nguyên fallback copied.rs và có hiệu lực khi khởi động lại.</string>
 </resources>

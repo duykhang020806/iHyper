@@ -163,6 +163,18 @@ final class Gpu {
     /** The user's choice to have iOS drawn on the CPU where the GPU cannot draw for it. */
     private static final String CPU_PREF = "cpu_rendering";
 
+    /** Experimental opt-in AHardwareBuffer zero-copy pool toggle (default off). */
+    static final String AHB_PREF = "ahb_zerocopy";
+    static final String AHB_ENV = "REIMS_VGPU_AHB_ZEROCOPY";
+
+    static boolean ahbZeroCopy(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(AHB_PREF, false);
+    }
+
+    static void setAhbZeroCopy(Context c, boolean on) {
+        c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(AHB_PREF, on).apply();
+    }
+
     static boolean cpuChosen(Context c) {
         return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(CPU_PREF, false);
     }
@@ -252,7 +264,7 @@ final class Gpu {
                 if (a.probe != Probe.SERVICES) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 cmd.add(SOCKET);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                Process p = launch(cmd, dir, log, a.small, ahbZeroCopy(c));
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Probe probe = a.effectiveProbe(policy.device, policy.appsOnly, log, from);
@@ -350,7 +362,7 @@ final class Gpu {
                 List<String> cmd = a.command(libs, host, policy.turnip);
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                Process p = launch(cmd, dir, log, a.small, ahbZeroCopy(c));
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 if (!up && p.isAlive()) timedOut = true;
                 boolean ended = end(p);
@@ -647,7 +659,7 @@ final class Gpu {
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
-    private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
+    private static Process launch(List<String> cmd, File dir, File log, boolean small, boolean ahbZeroCopy) throws IOException {
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
@@ -659,6 +671,7 @@ final class Gpu {
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
+        b.environment().put(AHB_ENV, ahbZeroCopy ? "1" : "0");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         b.environment().put(ShaderPrecompile.ENV, ShaderPrecompile.dir(dir).getPath());
         return b.start();

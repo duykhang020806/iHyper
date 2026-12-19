@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 21:56:20 +0700
+Subject: [PATCH] reims-vgpu: wire opt-in AhbPool probe and fix HostMappings
+ insert type
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ .../src/rt_platform/buffer.rs                 |  2 +-
+ crates/reims-vgpu/src/platform/rt.rs          | 65 ++++++++++++++++++-
+ crates/reims-vgpu/src/pool.rs                 |  5 ++
+ crates/reims-vgpu/src/pool/ahb_pool.rs        | 14 ++--
+ 4 files changed, 78 insertions(+), 8 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 2b8cd79a645217dc2edc40da449ce55a901591d5..169e4c38438e2848fa847b3fe9d1f65eed8fecd7 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -2451,7 +2451,7 @@ pub unsafe fn import_android_hardware_buffer_block(
+         Ok((block, memory_type)) => {
+             let _ = id.set(block.id);
+             if let Some(first) = mapping {
+-                mapped.0.lock().insert(block.id, first);
++                mapped.0.lock().insert(block.id, first.as_ptr().addr().to_u64());
+             }
+             Ok((block, memory_type))
+         }
+diff --git a/crates/reims-vgpu/src/platform/rt.rs b/crates/reims-vgpu/src/platform/rt.rs
+index d49e792ae247040391bb2d4cbb7dbadf45f7649f..dd286b3e0b2532c4482bc975f248c3f4efc7d2bd 100644
+--- a/crates/reims-vgpu/src/platform/rt.rs
++++ b/crates/reims-vgpu/src/platform/rt.rs
+@@ -33,6 +33,65 @@ fn host_memory_blocks(
+     None
+ }
+ 
++/// Probes the opt-in `AhbPool` + `AndroidAhbBackend` once when `REIMS_VGPU_AHB_ZEROCOPY=1`,
++/// verifying `AHARDWAREBUFFER_FORMAT_BLOB` allocation, Vulkan import, pool reuse, and deferred
++/// release, and logs the structured telemetry line. Always keeps `copied.rs` as fallback.
++fn probe_ahb_pool(device: &<RtPlatform as Platform>::Device) {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        let cfg = crate::pool::AhbPoolConfig::from_env();
++        if !cfg.enabled {
++            log::info!(
++                "ahb-pool: disabled ({}=0); using copied.rs fallback",
++                "REIMS_VGPU_AHB_ZEROCOPY"
++            );
++            return;
++        }
++        #[cfg(target_os = "android")]
++        {
++            let pool = crate::pool::AhbPool::new(cfg);
++            let mut backend = crate::pool::AndroidAhbBackend::new(device.clone_ref());
++            let probe_size = 64u64 << 10;
++            let first = pool.acquire(&mut backend, probe_size);
++            match first {
++                Ok(block) => {
++                    let mem_type = block.handle.memory_type;
++                    let size = block.class_bytes;
++                    pool.release(&mut backend, block);
++                    let reused = match pool.acquire(&mut backend, probe_size) {
++                        Ok(b2) => {
++                            pool.release(&mut backend, b2);
++                            true
++                        }
++                        Err(_) => false,
++                    };
++                    pool.drain(&mut backend);
++                    let stats = pool.stats();
++                    log::info!(
++                        "ahb-pool: enabled=1 probe=ok memory_type={mem_type} probe_size={size} \
++                         reused={reused} {}",
++                        stats.summary_line()
++                    );
++                }
++                Err(why) => {
++                    pool.drain(&mut backend);
++                    let stats = pool.stats();
++                    log::warn!(
++                        "ahb-pool: enabled=1 probe=refused reason={why:?}; falling back to \
++                         copied.rs {}",
++                        stats.summary_line()
++                    );
++                }
++            }
++        }
++        #[cfg(not(target_os = "android"))]
++        {
++            let _ = device;
++            log::info!("ahb-pool: enabled=1 skipped on non-Android host; using copied.rs fallback");
++        }
++    });
++}
++
+ impl ApiPlatform for RtPlatform {
+     /// rt keeps no texture over a device cache's buffer: each is a view of its shape's image
+     /// (`graphics::decode::surface_shapes`), and every surface is cached.
+@@ -109,10 +168,14 @@ impl ApiPlatform for RtPlatform {
+     /// The process's default device, or the device whose registry ID is `id`
+     /// (`Platform::open_device`).
+     fn metal_device(&self, registry_id: Option<u64>) -> Option<<Self as Platform>::Device> {
+-        match registry_id {
++        let dev = match registry_id {
+             None => self.system_default_device(),
+             Some(id) => self.open_device(id),
++        };
++        if let Some(ref device) = dev {
++            probe_ahb_pool(device);
+         }
++        dev
+     }
+ 
+     /// The limit rt's device is opened with from now on (`RtPlatform::set_host_memory_limit`):
+diff --git a/crates/reims-vgpu/src/pool.rs b/crates/reims-vgpu/src/pool.rs
+index 75fd074de920be0e9ef339bc773088d758b76098..1c65a6d99031ef84988745caf284cb404f0cefca 100644
+--- a/crates/reims-vgpu/src/pool.rs
++++ b/crates/reims-vgpu/src/pool.rs
+@@ -92,6 +92,11 @@
+ 
+ mod addresses;
+ mod ahb_pool;
++#[allow(unused_imports)]
++pub(crate) use ahb_pool::{AhbPool, AhbPoolConfig, AhbPoolStats};
++#[cfg(target_os = "android")]
++#[allow(unused_imports)]
++pub(crate) use ahb_pool::android::AndroidAhbBackend;
+ mod host_blocks;
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ mod host_memory_blocks;
+diff --git a/crates/reims-vgpu/src/pool/ahb_pool.rs b/crates/reims-vgpu/src/pool/ahb_pool.rs
+index 581d6d8478fefe4af9b19b092c5aa7c9832fba4a..9230385dfeb4a6478f8afd59d74000dc371ab1cb 100644
+--- a/crates/reims-vgpu/src/pool/ahb_pool.rs
++++ b/crates/reims-vgpu/src/pool/ahb_pool.rs
+@@ -417,9 +417,9 @@ impl<H> AhbPool<H> {
+ pub(crate) mod android {
+     use std::ffi::c_void;
+     use std::ptr::NonNull;
+-    use std::sync::Arc;
+ 
+     use metal2vulkan_runtime as rt;
++    use reims_vgpu_vulkan::rt_platform::{RtDevice, RtObj, import_android_hardware_buffer_block};
+ 
+     use super::AhbBackend;
+ 
+@@ -480,14 +480,14 @@ pub(crate) mod android {
+     unsafe impl Send for AndroidAhbHandle {}
+ 
+     /// Backend that allocates `AHARDWAREBUFFER_FORMAT_BLOB` buffers and imports them via
+-    /// `Device::import_android_hardware_buffer`.
++    /// `rt_platform::import_android_hardware_buffer_block` (`Device::import_android_hardware_buffer`).
+     pub(crate) struct AndroidAhbBackend {
+-        device: Arc<rt::Device>,
++        device: RtObj<RtDevice>,
+     }
+ 
+     impl AndroidAhbBackend {
+         /// Creates a backend bound to `device`.
+-        pub(crate) fn new(device: Arc<rt::Device>) -> Self {
++        pub(crate) fn new(device: RtObj<RtDevice>) -> Self {
+             Self { device }
+         }
+     }
+@@ -527,8 +527,10 @@ pub(crate) mod android {
+             // SAFETY: `raw` is live with `size` bytes, and `release` retains its refcount until
+             // all referencing GPU command buffers retire.
+             let imported = unsafe {
+-                self.device.import_android_hardware_buffer(
++                import_android_hardware_buffer_block(
++                    &self.device,
+                     raw.cast(),
++                    None,
+                     size,
+                     Some(release),
+                 )
+@@ -550,7 +552,7 @@ pub(crate) mod android {
+         }
+ 
+         fn destroy(&mut self, handle: Self::Handle) {
+-            let _ = self.device.release_block(handle.block);
++            let _ = self.device.rt().release_block(handle.block);
+             // SAFETY: matches the initial `AHardwareBuffer_allocate` refcount; the runtime
+             // block's deferred release holds the second refcount until GPU retirement.
+             unsafe { AHardwareBuffer_release(handle.raw.as_ptr()) };

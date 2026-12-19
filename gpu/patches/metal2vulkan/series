@@ -120,3 +120,7 @@ runtime-avoid-per-read-Vec-allocation-in-Held-plan-9.patch
 runtime-direct-clear-sRGB-UNORM-twin-shadows-and-reu.patch
 runtime-add-bounded-adaptive-backoff-for-idle-pool-e.patch
 metal2vulkan-cache-uniform_varyings-in-StageEntries-.patch
+metal2vulkan-runtime-add-Device-import_android_hardw.patch
+metal2vulkan-runtime-query-external-VkBuffer-memory-.patch
+metal2vulkan-runtime-document-VK_ANDROID_external_me.patch
+metal2vulkan-runtime-adapt-import_android_hardware_b.patch
