@@ -286,8 +286,9 @@ final class AudioLink {
                                 continue;
                             }
                             // Only silence remains (or drain timed out): zero reported haptic latency.
+                            boolean realAudioTimedOut = AudioIdlePolicy.isRealAudioRemaining(realEndFrame, played);
                             latencyMs = 0;
-                            if (n == 0 && running) {
+                            if (n == 0 && running && !realAudioTimedOut) {
                                 idlePolicy.beginHold(now);
                                 if (idlePolicy.shouldKeepHolding(now)) {
                                     long aheadFrames = written - played;
