@@ -1,0 +1,70 @@
+From 18328cf95c3418534a1aa2f14f6fa25592cc8e60 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 19:59:27 +0700
+Subject: [PATCH] compile: size compile pool adaptively from host core count
+ (#295)
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ crates/reims-vgpu/src/graphics/compile.rs | 31 ++++++++++++++++++-----
+ 1 file changed, 24 insertions(+), 7 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index f8f2f5887..8fd458a33 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -172,8 +172,27 @@ use reims_vgpu_vulkan::exit_gate;
+ use reims_vgpu_vulkan::rt_platform;
+ use zerocopy::FromBytes;
+ 
+-/// The most compile threads a device runs.
+-const MAX_THREADS: usize = 4;
++/// The fewest and most compile threads a device runs.
++const MIN_THREADS: usize = 2;
++const MAX_THREADS: usize = 8;
++
++/// Picks compile pool width from host core count while keeping cores free for render, display,
++/// audio, and guest threads: unchanged on 1-4 cores, reserves at least 3 cores above 4, capped
++/// at [`MAX_THREADS`].
++fn compile_pool_threads(cores: usize) -> usize {
++    if cores <= 4 {
++        cores.clamp(MIN_THREADS, 4)
++    } else {
++        cores.saturating_sub(3).clamp(4, MAX_THREADS)
++    }
++}
++
++/// Bounds concurrent speculative pre-pass compiles so synchronous creates always keep dedicated
++/// threads (1 reserved up to 4 workers, 2 reserved at 5+ workers).
++fn prepass_limit(started: usize) -> usize {
++    let reserved = if started >= 5 { 2 } else { 1 };
++    started.saturating_sub(reserved).max(1)
++}
+ 
+ /// The target of each compile's line.
+ const LOG_TARGET: &str = "reims_vgpu::graphics::compile";
+@@ -541,10 +560,8 @@ impl CompilePool {
+     /// the most. A thread the host refuses is not started; with none, compiles run where they
+     /// are handed over. `now` reads the platform's monotonic clock.
+     pub(crate) fn new(now: Now) -> CompilePool {
+-        let threads = std::thread::available_parallelism()
+-            .map_or(2, |n| n.get())
+-            .clamp(2, MAX_THREADS);
+-        CompilePool::with_threads(threads, now)
++        let cores = std::thread::available_parallelism().map_or(MIN_THREADS, |n| n.get());
++        CompilePool::with_threads(compile_pool_threads(cores), now)
+     }
+ 
+     /// The platform's monotonic clock, as the pool reads it.
+@@ -592,7 +609,7 @@ impl CompilePool {
+             }
+         }
+         let mut state = shared.state.lock();
+-        state.prepasses_most = started.saturating_sub(1).max(1);
++        state.prepasses_most = prepass_limit(started);
+         state.held_most = state.prepasses_most;
+         if started == 0 {
+             log::warn!(
+-- 
+2.55.0.windows.2
+

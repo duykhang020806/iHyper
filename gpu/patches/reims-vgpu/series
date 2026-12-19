@@ -60,3 +60,7 @@ bundle-store-y-inverted-colour-attachments-bottom-up.patch
 bundle-resolve-OpenGL-ES-s-multisampled-drawables-la.patch
 bundle-retain-command-buffer-handlers-via-_Block_cop.patch
 Android-give-the-Vulkan-platform-a-pipeline-answers-.patch
+p39-reims-292-parallel-surface-copy.patch
+p39-reims-294-offload-surface-pages-copy-wait.patch
+p39-reims-298-larger-staging-spare-pool.patch
+p39-reims-295-adaptive-compile-pool-threads.patch

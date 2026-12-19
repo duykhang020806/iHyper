@@ -111,3 +111,9 @@ link-allow-half-to-float-vertex-to-fragment-varyings.patch
 Runtime-keep-queued-index-releases-ahead-of-views.patch
 Forward-scalar-fragment-colors-from-known-struct-mem.patch
 Runtime-fall-back-to-bare-pipelines-when-own_inputs-.patch
+p39-m2v-67-cache-vertex-push-end.patch
+p39-m2v-83-stage-entries-kept-decodes.patch
+p39-m2v-86-raise-render-pass-cache.patch
+p39-m2v-87-raise-kernel-entries.patch
+p39-m2v-91-stack-sampler-writes.patch
+p39-m2v-93-shadow-copies-zero-alloc-hit.patch

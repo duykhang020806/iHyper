@@ -1,0 +1,61 @@
+From e7b155a37be7e20f33851505e6fb80d272bf06db Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 19:59:25 +0700
+Subject: [PATCH] runtime: avoid per-read Vec allocation in Held::plan (#93)
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ crates/metal2vulkan-runtime/src/shadow.rs | 37 ++++++++++++++---------
+ 1 file changed, 22 insertions(+), 15 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index da5f194f5..e2008125b 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -360,21 +360,28 @@ impl Held {
+                 .map(|held| read.past(held))
+                 .min_by_key(Area::texels)
+                 .unwrap_or(read);
+-            let stale = (self.stale.iter())
+-                .map(|area| read.meet(area))
+-                .filter(|piece| !self.fresh.iter().any(|fresh| fresh.contains(piece)))
+-                .map(|piece| (piece, Moment::AfterBarrier));
+-            let pieces: Vec<(Area, Moment)> = std::iter::once((past, new))
+-                .chain(stale)
+-                .filter(|(area, _)| !area.is_empty())
+-                .collect();
+-            for (area, moment) in pieces {
+-                let copy = Planned {
+-                    area,
+-                    own_pixel,
+-                    moment,
+-                };
+-                join(&mut copies, copy);
++            if !past.is_empty() {
++                join(
++                    &mut copies,
++                    Planned {
++                        area: past,
++                        own_pixel,
++                        moment: new,
++                    },
++                );
++            }
++            for stale_area in &self.stale {
++                let piece = read.meet(stale_area);
++                if !piece.is_empty() && !self.fresh.iter().any(|fresh| fresh.contains(&piece)) {
++                    join(
++                        &mut copies,
++                        Planned {
++                            area: piece,
++                            own_pixel,
++                            moment: Moment::AfterBarrier,
++                        },
++                    );
++                }
+             }
+             if !past.is_empty() {
+                 keep(&mut self.areas, read);
+-- 
+2.55.0.windows.2
+

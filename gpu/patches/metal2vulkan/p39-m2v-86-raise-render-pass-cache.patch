@@ -1,0 +1,49 @@
+From 12d9e1ffb4ce02a839a910af169fd14e82081a77 Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 19:59:24 +0700
+Subject: [PATCH] runtime: raise render_pass::KEPT from 64 to 256 (#86)
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ crates/metal2vulkan-runtime/src/render_pass.rs       | 2 +-
+ crates/metal2vulkan-runtime/src/tests/render_pass.rs | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 209076ed6..66cb210ac 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -72,7 +72,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
+ 
+ /// The most render pass objects, and the most framebuffers, the device keeps for its recent
+ /// passes.
+-pub(crate) const KEPT: usize = 64;
++pub(crate) const KEPT: usize = 256;
+ 
+ #[cfg(test)]
+ thread_local! {
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 86315c5ff..35ef59fd1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -296,7 +296,7 @@ fn the_begin_again_loads_everything() {
+ }
+ 
+ #[test]
+-fn the_device_keeps_the_last_sixty_four() {
++fn the_device_keeps_the_last_kept() {
+     let mut kept: Kept<u32, u32> = Kept::new();
+     for key in 0..KEPT as u32 {
+         kept.keep(key, key);
+@@ -305,7 +305,7 @@ fn the_device_keeps_the_last_sixty_four() {
+     // Key 0 used again: key 1 is the least recently used.
+     assert_eq!(kept.find(&0), Some(0));
+     kept.keep(1000, 1000);
+-    assert_eq!(kept.len(), KEPT, "the 65th puts one out");
++    assert_eq!(kept.len(), KEPT, "one past KEPT puts one out");
+     assert_eq!(kept.find(&1), None);
+     assert_eq!(kept.find(&0), Some(0));
+     assert_eq!(kept.find(&1000), Some(1000));
+-- 
+2.55.0.windows.2
+

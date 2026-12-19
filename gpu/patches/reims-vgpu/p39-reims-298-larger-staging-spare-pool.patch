@@ -1,0 +1,41 @@
+From 3ec740868bd9efcf0a34f85baaff069e47c7f00b Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 19:59:28 +0700
+Subject: [PATCH] surface_cache: raise staging spare pool from 2 to 4 pieces
+ (#298)
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ crates/reims-vgpu/src/graphics/decode/surface_cache.rs | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index f31761266..65b4e70ec 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -8563,7 +8563,7 @@ impl<P: Platform> SurfaceCaches<P> {
+                 true
+             });
+         }
+-        // Take at most the two kept pieces. Only look for a longest fit where they fall short.
++        // Take at most the kept spare pieces. Only look for a longest fit where they fall short.
+         let mut idle = [const { None }; (SPARE_BYTES / PIECE) as usize];
+         let mut taken = 0;
+         for slot in idle.iter_mut().take(fits) {
+@@ -14573,9 +14573,10 @@ impl<P: Platform> Circulation<P> {
+     }
+ }
+ 
+-/// The bytes of the staged copies' kept pieces ([`Spares`]): two whole pieces, what the steady
+-/// state's repeated copies take, where a copy longer than they hold makes the rest.
+-const SPARE_BYTES: u64 = 2 * PIECE;
++/// The bytes of the staged copies' kept pieces ([`Spares`]): four whole pieces (64 MiB), lazily
++/// allocated so light workloads stay at <= 32 MiB while overlapping fills (e.g. transparent Liquid
++/// Glass) avoid thrashing scratch allocations. A copy longer than they hold makes the rest.
++const SPARE_BYTES: u64 = 4 * PIECE;
+ 
+ /// The staged copies' kept pieces (the module doc, "Staged copies"): `cap` bytes of whole pieces,
+ /// `piece` bytes each, which circulate. A copy takes an idle one for each piece it needs, of any
+-- 
+2.55.0.windows.2
+

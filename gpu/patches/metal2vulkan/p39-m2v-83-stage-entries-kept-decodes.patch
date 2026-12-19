@@ -1,0 +1,78 @@
+From 00baf084528a02237c098307447dc3bd61b43cbc Mon Sep 17 00:00:00 2001
+From: DuyKhang <contact@mahira.top>
+Date: Sat, 19 Dec 2026 19:59:24 +0700
+Subject: [PATCH] metal2vulkan: raise StageEntries::KEPT_DECODES from 4 to 16
+ (#83)
+
+Signed-off-by: DuyKhang <contact@mahira.top>
+---
+ crates/metal2vulkan/src/pipeline/compile.rs            | 10 +++++-----
+ .../src/tests/library_entries_decode_once.rs           | 10 +++++-----
+ 2 files changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 1a593365b..01fc71e3c 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -924,7 +924,7 @@ pub(crate) fn stage_uses_direct_arguments(
+ /// (`Device::compile_function`).
+ ///
+ /// **Bounded.** It keeps at most 32 specialized entries and at most 64 MiB of them (each entry
+-/// counted as the ledger bytes specializing it held), at most 32 plain answers, and at most 4
++/// counted as the ledger bytes specializing it held), at most 32 plain answers, and at most 16
+ /// module decodes and 32 MiB of them (each counted as the ledger bytes decoding it held); past
+ /// any of those, the least recently used go, so an object that outlives one creation never grows
+ /// without bound. A refusal is not kept: the next ask makes it again.
+@@ -943,10 +943,10 @@ pub(crate) const KEPT_ENTRIES: usize = 32;
+ /// an object shared between creations holds a fraction of one attempt's room.
+ pub(crate) const KEPT_ENTRY_BYTES: u64 = 64 << 20;
+ 
+-/// The most module decodes one [`StageEntries`] keeps, whatever their sizes: a render creation's
+-/// three stages and one more, which is the window a sweep of states, or a library's entries
+-/// compiled in turn, asks over.
+-pub(crate) const KEPT_DECODES: usize = 4;
++/// The most module decodes one [`StageEntries`] keeps, whatever their sizes: enough for a shared
++/// device's concurrent compile workers across several metallibs while remaining bounded by
++/// [`KEPT_DECODE_BYTES`] (32 MiB).
++pub(crate) const KEPT_DECODES: usize = 16;
+ 
+ /// The most bytes of module decodes one [`StageEntries`] keeps: 32 MiB, each decode counted as
+ /// the ledger bytes decoding it held. Half the entries' room, and a sixteenth of one
+diff --git a/crates/metal2vulkan/src/tests/library_entries_decode_once.rs b/crates/metal2vulkan/src/tests/library_entries_decode_once.rs
+index 56f8fc5f3..9656360a3 100644
+--- a/crates/metal2vulkan/src/tests/library_entries_decode_once.rs
++++ b/crates/metal2vulkan/src/tests/library_entries_decode_once.rs
+@@ -534,9 +534,9 @@ fn an_object_filled_past_its_bounds_keeps_only_the_most_recent() {
+ }
+ 
+ /// Asked past its decode and answer bounds, the object keeps the most recently used and no more:
+-/// the plain answers of every stage of seven libraries of different bytes (the multi-entry
+-/// fixture's module under seven source file names, six stages each), asked through one object,
+-/// read seven decodes and make forty-two answers, and leave [`KEPT_DECODES`] decodes and
++/// the plain answers of every stage of `KEPT_DECODES + 1` libraries of different bytes (the
++/// multi-entry fixture's module under distinct source file names, six stages each), asked through
++/// one object, read `KEPT_DECODES + 1` decodes and leave [`KEPT_DECODES`] decodes and
+ /// [`KEPT_ENTRIES`] answers held. The last answer is found again, reading nothing; the first
+ /// library's first, gone past both bounds, is read again, and its module's decode with it.
+ ///
+@@ -546,7 +546,7 @@ fn an_object_filled_past_its_bounds_keeps_only_the_most_recent() {
+ fn an_object_asked_past_its_decode_and_answer_bounds_keeps_only_the_most_recent() {
+     use crate::pipeline::compile::{stage_returns_value, KEPT_DECODES, KEPT_ENTRIES};
+     use crate::pipeline::testing::llvm_assemble_text;
+-    const LIBRARIES: usize = 7;
++    const LIBRARIES: usize = KEPT_DECODES + 1;
+     let text = std::fs::read_to_string(fixtures_dir().join(format!("{MANY}.ll")))
+         .expect("the fixture's text");
+     let named = "source_filename = \"-\"";
+@@ -571,7 +571,7 @@ fn an_object_asked_past_its_decode_and_answer_bounds_keeps_only_the_most_recent(
+     assert_eq!(
+         hashes.len(),
+         LIBRARIES,
+-        "seven libraries of different bytes"
++        "distinct libraries of different bytes"
+     );
+     let per = stages[0].len();
+     let asked = (per * LIBRARIES) as u64;
+-- 
+2.55.0.windows.2
+
