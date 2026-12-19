@@ -147,16 +147,6 @@ class FrameHint {
     return actual_ns > gap_ns / 2 && actual_ns < kSecondNs;
   }
 
-  // Tightening the target (e.g. 60 Hz -> 120 Hz) applies immediately. Relaxing it (e.g.
-  // 120 Hz -> 60 Hz) waits until the frame actually finishes within the new refresh period, so
-  // ADPF does not drop uclamp_min mid-spike while still relaxing immediately for idle or smooth
-  // 60 fps content.
-  static bool should_relax_target(int64_t current_target_ns, int64_t desired_target_ns,
-                                  int64_t actual_ns, int64_t period_ns) {
-    if (current_target_ns <= 0 || desired_target_ns <= current_target_ns) return true;
-    return actual_ns <= period_ns;
-  }
-
   // Accept numbered workers and the unnumbered names proposed in #1802.
   static ThreadKind classify_comm(const char* comm) {
     if (strncmp(comm, "reims-vgpu.wind", 15) == 0) return ThreadKind::kWindow;
@@ -298,19 +288,27 @@ class FrameHint {
     if (unsupported_) return;
     // iOS's threads keep a clock of their own: this process's, once due, can wait frames on end
     // for a placement scan's snapshot, and theirs are not read again at each of those frames.
-    const bool guest_was_new = guest_target_ns_ <= 0;
     if (guests_changed_ || guests_at_ < 0 || now - guests_at_ >= kThreadRefreshNs) update_guests(now);
     if (!session_ && !guest_session_) return;
     const int64_t effective_target = (period_ns * 3) / 4;
-    if (session_ && effective_target != target_ns_ &&
-        should_relax_target(target_ns_, effective_target, actual_ns, period_ns) &&
-        seams_.update_target(session_, effective_target) == 0)
-      target_ns_ = effective_target;
-    if (guest_session_ && effective_target != guest_target_ns_ &&
-        (guest_was_new ||
-         should_relax_target(guest_target_ns_, effective_target, actual_ns, period_ns)) &&
-        seams_.update_target(guest_session_, effective_target) == 0)
-      guest_target_ns_ = effective_target;
+    // Always apply the physical display cap immediately on both sessions so thermal,
+    // battery-saver, and power policies are respected (kernel/display_link.h). If a frame is
+    // already over budget when relaxing, issue a one-shot workload-increase hint instead of
+    // holding a stale 120 Hz target.
+    bool target_relaxed = false;
+    bool guest_relaxed = false;
+    if (session_ && effective_target != target_ns_) {
+      if (seams_.update_target(session_, effective_target) == 0) {
+        target_relaxed = target_ns_ > 0 && effective_target > target_ns_;
+        target_ns_ = effective_target;
+      }
+    }
+    if (guest_session_ && effective_target != guest_target_ns_) {
+      if (seams_.update_target(guest_session_, effective_target) == 0) {
+        guest_relaxed = guest_target_ns_ > 0 && effective_target > guest_target_ns_;
+        guest_target_ns_ = effective_target;
+      }
+    }
     int64_t reported_ns = actual_ns;
     // The Home Screen can keep sending small updates at 10 Hz. No single gap
     // reaches the idle threshold there. Request headroom once when the cadence
@@ -320,6 +318,7 @@ class FrameHint {
     const bool active = active_interval(gap);
     const bool resume = gap > kIdleGapNs ||
         (active && sparse_since_ >= 0 && last_report_at_ - sparse_since_ > kIdleGapNs);
+    const bool refresh_drop_spike = (target_relaxed || guest_relaxed) && actual_ns > period_ns;
     if (gap <= 0 || active || gap > kIdleGapNs || busy_frame(gap, actual_ns))
       sparse_since_ = -1;
     else if (sparse_since_ < 0)
@@ -330,6 +329,8 @@ class FrameHint {
       if (!session) continue;
       if (resume && seams_.notify_workload_increase)
         seams_.notify_workload_increase(session, true, true, "idroid-resume");
+      else if (refresh_drop_spike && seams_.notify_workload_increase)
+        seams_.notify_workload_increase(session, true, true, "idroid-refresh-drop");
       seams_.report(session, reported_ns);
     }
     note(now, actual_ns, drawn);
@@ -916,6 +917,7 @@ class FrameHint {
     if (ranked.empty()) {
       if (guest_session_) seams_.close(guest_session_);
       guest_session_ = nullptr;
+      guest_target_ns_ = 0;
       guest_tids_.clear();
       return;
     }
