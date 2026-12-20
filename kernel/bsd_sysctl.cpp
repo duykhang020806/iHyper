@@ -410,7 +410,8 @@ Sys cellular_value(const uint64_t* a, bool blocking_wait) {
     cellular::Report report;
   } v{};
   static_assert(sizeof v == 192);
-  if (identity::ios() && proc::cred().euid != 0) return Sys::fail(d::EPERM_);
+  if (!identity::ios()) return Sys::fail(d::ENOENT_);
+  if (proc::cred().euid != 0) return Sys::fail(d::EPERM_);
   if (!blocking_wait && a[4]) return Sys::fail(d::EPERM_);
   uint32_t seen_gen = 0;
   int32_t timeout_ms = 1000;

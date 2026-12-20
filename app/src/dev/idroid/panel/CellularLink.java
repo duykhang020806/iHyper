@@ -99,7 +99,7 @@ final class CellularLink {
     private final Object lock = new Object();
     private final SlotState[] slots = {new SlotState(), new SlotState()};
     private final Map<Integer, Object> callbacks = new HashMap<>();
-    private final Executor executor = Runnable::run;
+    private final Executor executor;
     private boolean started;
     private boolean airplaneMode;
     private boolean mobileDataEnabled;
@@ -116,11 +116,22 @@ final class CellularLink {
 
     private CellularLink(Context c) {
         app = c;
+        if (Build.VERSION.SDK_INT >= 28) {
+            executor = c.getMainExecutor();
+        } else {
+            final android.os.Handler mainHandler =
+                    new android.os.Handler(android.os.Looper.getMainLooper());
+            executor = mainHandler::post;
+        }
     }
 
     static synchronized void start(Context c) {
         if (instance == null) instance = new CellularLink(c.getApplicationContext());
         instance.begin();
+    }
+
+    static synchronized void stop() {
+        if (instance != null) instance.shutdown();
     }
 
     /** Asks once for optional READ_PHONE_STATE; denial is remembered cleanly. */
@@ -150,6 +161,43 @@ final class CellularLink {
     static boolean hasReadPhoneState(Context c) {
         return c.checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
                 == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void shutdown() {
+        BroadcastReceiver r;
+        ConnectivityManager.NetworkCallback nc;
+        SubscriptionManager.OnSubscriptionsChangedListener sl;
+        synchronized (lock) {
+            if (!started) return;
+            started = false;
+            r = receiver;
+            receiver = null;
+            nc = netCallback;
+            netCallback = null;
+            sl = subListener;
+            subListener = null;
+        }
+        if (r != null) {
+            try { app.unregisterReceiver(r); } catch (RuntimeException ignored) {}
+        }
+        if (nc != null) {
+            ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
+            if (cm != null) {
+                try { cm.unregisterNetworkCallback(nc); } catch (RuntimeException ignored) {}
+            }
+        }
+        if (sl != null) {
+            SubscriptionManager sm = app.getSystemService(SubscriptionManager.class);
+            if (sm != null) {
+                try { sm.removeOnSubscriptionsChangedListener(sl); } catch (RuntimeException ignored) {}
+            }
+        }
+        TelephonyManager tm = app.getSystemService(TelephonyManager.class);
+        if (tm != null) {
+            synchronized (lock) {
+                clearCallbacksLocked(tm);
+            }
+        }
     }
 
     private void begin() {
@@ -394,8 +442,8 @@ final class CellularLink {
                 Log.w(TAG, "cellular: TelephonyCallback refused for slot " + slotIdx + ": " + e.getMessage());
             }
         } else {
-            PhoneStateListener listener = new LegacyListener(slotIdx);
             try {
+                PhoneStateListener listener = new LegacyListener(slotIdx);
                 subTm.listen(listener,
                         PhoneStateListener.LISTEN_SIGNAL_STRENGTHS
                                 | PhoneStateListener.LISTEN_SERVICE_STATE);
@@ -455,12 +503,14 @@ final class CellularLink {
         if (ss == null || slotIdx < 0 || slotIdx >= MAX_SIMS) return;
         int level = Math.max(0, Math.min(4, ss.getLevel()));
         int dbm = 0;
-        try {
-            if (!ss.getCellSignalStrengths().isEmpty()) {
-                int raw = ss.getCellSignalStrengths().get(0).getDbm();
-                if (raw >= -140 && raw <= -30) dbm = raw;
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                if (!ss.getCellSignalStrengths().isEmpty()) {
+                    int raw = ss.getCellSignalStrengths().get(0).getDbm();
+                    if (raw >= -140 && raw <= -30) dbm = raw;
+                }
+            } catch (RuntimeException ignored) {
             }
-        } catch (RuntimeException ignored) {
         }
         synchronized (lock) {
             slots[slotIdx].signalLevel = (byte) level;

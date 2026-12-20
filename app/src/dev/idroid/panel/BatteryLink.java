@@ -206,6 +206,7 @@ final class BatteryLink {
                 for (java.util.Map.Entry<Integer, byte[]> e : last.entrySet()) {
                     if (!fresh.contains(e.getKey())) continue;
                     if (e.getKey() == LocationLink.MAGIC && !ios) continue;
+                    if (e.getKey() == CellularLink.MAGIC && !ios) continue;
                     byte[] record = e.getValue();
                     if (e.getKey() == MAGIC && device == Device.WATCH && !watchOnCharger(app)) {
                         // Keep the cached Android reading intact for the next device.
