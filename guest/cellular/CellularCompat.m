@@ -110,14 +110,21 @@ static void safe_set(id obj, id val, const char* key) {
   }
 }
 
+static BOOL my_isDualSIMEnabled(id self, SEL _cmd) {
+  (void)_cmd;
+  id s1 = safe_get(self, "_slot1SubscriptionContext");
+  id s2 = safe_get(self, "_slot2SubscriptionContext");
+  return (s1 != nil && s2 != nil);
+}
+
 static id my_st_init(id self, SEL _cmd) {
   id r = ((id (*)(id, SEL))g_orig_st_init)(self, _cmd);
   if (r) {
     if (!g_sb_provider) g_sb_provider = r;
-    // Reflect real host cellular radio + Dual-SIM state so SpringBoard does not
-    // fall back to SOS when valid registered subscription contexts are present.
+    // Reflect real host cellular radio state without permanently forcing dual-SIM:
+    // isDualSIMEnabled dynamically checks both _slot1SubscriptionContext and
+    // _slot2SubscriptionContext populated from the host.
     safe_set(r, @YES, "_containsCellularRadio");
-    safe_set(r, @YES, "_cachedDualSIMEnabled");
     safe_set(r, @NO, "_cachedRadioModuleDead");
     safe_set(r, @0, "_cachedSuppressesCellDataIndicator");
     safe_set(r, @0, "_cachedSuppressesCellIndicators");
@@ -146,16 +153,15 @@ static void inspect_springboard_telephony(void) {
     sb_log("STTelephonyStateProvider instance: not captured yet");
     return;
   }
-  sb_log("ST_state radioDead=%s hasCell=%s dualSIM=%s hasRadio=%s suppData=%s suppCell=%s",
+  sb_log("ST_state radioDead=%s hasCell=%s dualSIM_method=%d hasRadio=%s suppData=%s suppCell=%s",
          [[safe_get(sp, "_cachedRadioModuleDead") description] UTF8String] ?: "?",
          [[safe_get(sp, "_hasCellularTelephony") description] UTF8String] ?: "?",
-         [[safe_get(sp, "_cachedDualSIMEnabled") description] UTF8String] ?: "?",
+         (int)my_isDualSIMEnabled(sp, NULL),
          [[safe_get(sp, "_containsCellularRadio") description] UTF8String] ?: "?",
          [[safe_get(sp, "_cachedSuppressesCellDataIndicator") description] UTF8String] ?: "?",
          [[safe_get(sp, "_cachedSuppressesCellIndicators") description] UTF8String] ?: "?");
-  sb_log("ST_slots slot1=%s slot2=%s",
-         [[safe_get(sp, "_slot1SubscriptionContext") description] UTF8String] ?: "nil",
-         [[safe_get(sp, "_slot2SubscriptionContext") description] UTF8String] ?: "nil");
+  sb_log("ST_slot1=%s", [[safe_get(sp, "_slot1SubscriptionContext") description] UTF8String] ?: "nil");
+  sb_log("ST_slot2=%s", [[safe_get(sp, "_slot2SubscriptionContext") description] UTF8String] ?: "nil");
 }
 
 __attribute__((constructor)) static void installCellularCompat(void) {
@@ -173,6 +179,8 @@ __attribute__((constructor)) static void installCellularCompat(void) {
     if (cls) {
       Method m = class_getInstanceMethod(cls, sel_registerName("init"));
       if (m) g_orig_st_init = method_setImplementation(m, (IMP)my_st_init);
+      Method dm = class_getInstanceMethod(cls, sel_registerName("isDualSIMEnabled"));
+      if (dm) method_setImplementation(dm, (IMP)my_isDualSIMEnabled);
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
