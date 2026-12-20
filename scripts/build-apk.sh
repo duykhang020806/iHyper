@@ -196,7 +196,8 @@ mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-pkgclient \
               build/guest-installer/idroid-map-snapshot.dylib build/guest-installer/idroid-sensors.dylib \
               build/guest-dns/idroid-dns build/guest-location/idroid-location \
-              build/guest-cellular/idroid-cellular; do
+              build/guest-cellular/idroid-cellular \
+              build/guest-cellular/idroid-cellular-compat.dylib; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else
