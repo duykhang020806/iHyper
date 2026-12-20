@@ -26,6 +26,25 @@
 
 extern CFTypeRef MGCopyAnswer(CFStringRef question) __attribute__((weak_import));
 extern Boolean MGGetBoolAnswer(CFStringRef question) __attribute__((weak_import));
+extern Boolean MobileGestalt_get_cellularDataCapability(void) __attribute__((weak_import));
+
+static void pref_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void pref_log(const char* fmt, ...) {
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+  va_end(ap);
+  if (n <= 0) return;
+  if ((size_t)n >= sizeof(buf) - 1) n = (int)(sizeof(buf) - 2);
+  buf[n++] = '\n';
+  int fd = open("/private/var/log/idroid-cellular-pref.log",
+                O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  if (fd >= 0) {
+    (void)write(fd, buf, (size_t)n);
+    close(fd);
+  }
+}
 
 static void sb_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void sb_log(const char* fmt, ...) {
@@ -62,6 +81,10 @@ static Boolean my_MGGetBoolAnswer(CFStringRef question) {
   return false;
 }
 
+static Boolean my_MobileGestalt_get_cellularDataCapability(void) {
+  return true;
+}
+
 struct interpose_pair {
   const void* replacement;
   const void* replacee;
@@ -71,6 +94,8 @@ __attribute__((used, section("__DATA,__interpose")))
 static const struct interpose_pair kInterpose[] = {
     {(const void*)my_MGCopyAnswer, (const void*)MGCopyAnswer},
     {(const void*)my_MGGetBoolAnswer, (const void*)MGGetBoolAnswer},
+    {(const void*)my_MobileGestalt_get_cellularDataCapability,
+     (const void*)MobileGestalt_get_cellularDataCapability},
 };
 
 static id safe_get(id obj, const char* key) {
@@ -90,26 +115,15 @@ static void inspect_springboard_telephony(void) {
     return;
   }
   sb_log("STTelephonyStateProvider: found");
-  SEL shared = sel_registerName("sharedTelephonyStateProvider");
-  id sp = nil;
-  if ([cls respondsToSelector:shared]) {
-    sp = ((id (*)(id, SEL))objc_msgSend)(cls, shared);
+  Class meta = object_getClass(cls);
+  unsigned int cm = 0;
+  Method* cmethods = class_copyMethodList(meta, &cm);
+  NSMutableString* cms = [NSMutableString stringWithString:@"class_methods:"];
+  for (unsigned int i = 0; i < cm && i < 12; i++) {
+    [cms appendFormat:@" %s", sel_getName(method_getName(cmethods[i]))];
   }
-  if (!sp) {
-    sb_log("sharedTelephonyStateProvider: nil");
-    return;
-  }
-  sb_log("hasCellularTelephony=%s isDualSIMEnabled=%s isCellularTelephonyCapable=%s",
-         [[safe_get(sp, "hasCellularTelephony") description] UTF8String] ?: "?",
-         [[safe_get(sp, "isDualSIMEnabled") description] UTF8String] ?: "?",
-         [[safe_get(sp, "isCellularTelephonyCapable") description] UTF8String] ?: "?");
-  sb_log("subscriptionInfo=%s",
-         [[safe_get(sp, "subscriptionInfo") description] UTF8String] ?: "nil");
-  id slot1 = safe_get(sp, "slot1");
-  id slot2 = safe_get(sp, "slot2");
-  if (slot1) sb_log("slot1=%s", [[slot1 description] UTF8String] ?: "?");
-  if (slot2) sb_log("slot2=%s", [[slot2 description] UTF8String] ?: "?");
-  // Also dump up to 20 ivar names so we can see STTelephonyStateProvider's exact fields.
+  free(cmethods);
+  sb_log("%s", cms.UTF8String);
   unsigned int icount = 0;
   Ivar* ivars = class_copyIvarList(cls, &icount);
   NSMutableString* iv = [NSMutableString stringWithString:@"ivars:"];
@@ -118,13 +132,16 @@ static void inspect_springboard_telephony(void) {
   }
   free(ivars);
   sb_log("%s", iv.UTF8String);
+  sb_log("MG_cellular_data_direct=%d", MobileGestalt_get_cellularDataCapability ? (int)MobileGestalt_get_cellularDataCapability() : -1);
 }
 
 __attribute__((constructor)) static void installCellularCompat(void) {
   const char* name = getprogname();
   if (!name) return;
   if (strcmp(name, "Preferences") == 0) {
-    // Interpose handles MGCopyAnswer/MGGetBoolAnswer("cellular-data") -> YES.
+    unlink("/private/var/log/idroid-cellular-pref.log");
+    pref_log("loaded in Preferences: direct_cap=%d",
+             MobileGestalt_get_cellularDataCapability ? (int)MobileGestalt_get_cellularDataCapability() : -1);
     return;
   }
   if (strcmp(name, "SpringBoard") == 0) {
