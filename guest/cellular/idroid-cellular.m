@@ -776,9 +776,31 @@ static Protocol* find_delegate_protocol(void) {
   if (completion) completion(nil, unsupported_error(_cmd));
 }
 
+static NSMethodSignature* protocol_signature_for_selector(SEL sel) {
+  static Protocol* s_protos[3];
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    s_protos[0] = objc_getProtocol("CTXPCServiceInterface");
+    s_protos[1] = objc_getProtocol("CoreTelephonyClientInterface");
+    s_protos[2] = objc_getProtocol("CTXPCServiceBaseInterface");
+  });
+  for (size_t i = 0; i < 3; i++) {
+    if (!s_protos[i]) continue;
+    struct objc_method_description md =
+        protocol_getMethodDescription(s_protos[i], sel, YES, YES);
+    if (!md.types) md = protocol_getMethodDescription(s_protos[i], sel, NO, YES);
+    if (md.types) return [NSMethodSignature signatureWithObjCTypes:md.types];
+  }
+  return nil;
+}
+
 - (NSMethodSignature*)methodSignatureForSelector:(SEL)sel {
   NSMethodSignature* sig = [super methodSignatureForSelector:sel];
   if (sig) return sig;
+  NSMethodSignature* ps = protocol_signature_for_selector(sel);
+  if (ps) return ps;
+  // Fallback preserves exact arity so forwardInvocation: can invalidate the
+  // connection cleanly without guessing argument types or reading non-blocks.
   NSString* name = NSStringFromSelector(sel);
   NSUInteger colons = 0;
   for (NSUInteger i = 0; i < name.length; i++) {
@@ -789,9 +811,8 @@ static Protocol* find_delegate_protocol(void) {
   return [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
 }
 
-// Apple Block ABI layout (clang Block-ABI-Apple.txt) used to inspect reply
-// block arity/signature in forwardInvocation: so unsupported CoreTelephony
-// XPC requests always complete cleanly instead of leaving clients blocked.
+// Apple Block ABI layout (clang Block-ABI-Apple.txt) used strictly for
+// arguments confirmed to be blocks ("@?") by the real protocol signature.
 struct idroid_block_descriptor_1 {
   unsigned long int reserved;
   unsigned long int size;
@@ -819,44 +840,52 @@ static const char* idroid_block_signature(id block) {
 
 - (void)forwardInvocation:(NSInvocation*)inv {
   NSError* err = unsupported_error(inv.selector);
-  NSMethodSignature* sig = inv.methodSignature;
-  NSUInteger argc = sig.numberOfArguments;
+  NSMethodSignature* protoSig = protocol_signature_for_selector(inv.selector);
   BOOL replied = NO;
-  if (argc >= 3) {
-    const char* lastType = [sig getArgumentTypeAtIndex:argc - 1];
-    if (lastType && lastType[0] == '@') {
+  if (protoSig && protoSig.numberOfArguments >= 3) {
+    NSUInteger lastIdx = protoSig.numberOfArguments - 1;
+    const char* lastType = [protoSig getArgumentTypeAtIndex:lastIdx];
+    // Only treat the last argument as a reply block when the verified protocol
+    // signature explicitly encodes it as a block ("@?").
+    if (lastType && lastType[0] == '@' && lastType[1] == '?') {
       __unsafe_unretained id maybeBlock = nil;
-      [inv getArgument:&maybeBlock atIndex:(NSInteger)(argc - 1)];
+      [inv getArgument:&maybeBlock atIndex:(NSInteger)lastIdx];
       const char* blockSig = maybeBlock ? idroid_block_signature(maybeBlock) : NULL;
       if (blockSig) {
         @try {
           NSMethodSignature* bsig = [NSMethodSignature signatureWithObjCTypes:blockSig];
           if (bsig && bsig.methodReturnType && bsig.methodReturnType[0] == 'v') {
             NSUInteger bargs = bsig.numberOfArguments;
-            if (bargs == 2) {
-              ((void (^)(NSError*))maybeBlock)(err);
-              replied = YES;
-            } else if (bargs == 3) {
-              const char* t1 = [bsig getArgumentTypeAtIndex:1];
-              if (t1 && (t1[0] == 'B' || t1[0] == 'c')) {
-                ((void (^)(BOOL, NSError*))maybeBlock)(NO, err);
+            const char* errType = bargs >= 2 ? [bsig getArgumentTypeAtIndex:bargs - 1] : NULL;
+            // Verify final reply parameter is an object (NSError*) before passing err.
+            if (errType && errType[0] == '@' && errType[1] != '?') {
+              if (bargs == 2) {
+                ((void (^)(NSError*))maybeBlock)(err);
                 replied = YES;
-              } else if (t1 && t1[0] == '@') {
-                ((void (^)(id, NSError*))maybeBlock)(nil, err);
-                replied = YES;
-              } else if (t1 && (t1[0] == 'q' || t1[0] == 'i' || t1[0] == 'Q' || t1[0] == 'I')) {
-                ((void (^)(NSInteger, NSError*))maybeBlock)(0, err);
-                replied = YES;
-              }
-            } else if (bargs == 4) {
-              const char* t1 = [bsig getArgumentTypeAtIndex:1];
-              const char* t2 = [bsig getArgumentTypeAtIndex:2];
-              if (t1 && t2 && (t1[0] == 'B' || t1[0] == 'c') && t2[0] == '@') {
-                ((void (^)(BOOL, id, NSError*))maybeBlock)(NO, nil, err);
-                replied = YES;
-              } else if (t1 && t2 && t1[0] == '@' && t2[0] == '@') {
-                ((void (^)(id, id, NSError*))maybeBlock)(nil, nil, err);
-                replied = YES;
+              } else if (bargs == 3) {
+                const char* t1 = [bsig getArgumentTypeAtIndex:1];
+                if (t1 && (t1[0] == 'B' || t1[0] == 'c')) {
+                  ((void (^)(BOOL, NSError*))maybeBlock)(NO, err);
+                  replied = YES;
+                } else if (t1 && t1[0] == '@' && t1[1] != '?') {
+                  ((void (^)(id, NSError*))maybeBlock)(nil, err);
+                  replied = YES;
+                } else if (t1 && (t1[0] == 'q' || t1[0] == 'i' || t1[0] == 'Q' || t1[0] == 'I')) {
+                  ((void (^)(NSInteger, NSError*))maybeBlock)(0, err);
+                  replied = YES;
+                }
+              } else if (bargs == 4) {
+                const char* t1 = [bsig getArgumentTypeAtIndex:1];
+                const char* t2 = [bsig getArgumentTypeAtIndex:2];
+                if (t1 && t2 && (t1[0] == 'B' || t1[0] == 'c') &&
+                    t2[0] == '@' && t2[1] != '?') {
+                  ((void (^)(BOOL, id, NSError*))maybeBlock)(NO, nil, err);
+                  replied = YES;
+                } else if (t1 && t2 && t1[0] == '@' && t1[1] != '?' &&
+                           t2[0] == '@' && t2[1] != '?') {
+                  ((void (^)(id, id, NSError*))maybeBlock)(nil, nil, err);
+                  replied = YES;
+                }
               }
             }
           }
@@ -864,15 +893,16 @@ static const char* idroid_block_signature(id block) {
           (void)e;
         }
       }
+    } else {
+      // Verified one-way selector (no reply block).
+      return;
     }
   }
   if (!replied) {
-    NSString* selName = NSStringFromSelector(inv.selector);
-    if ([selName containsString:@"completion:"] || [selName containsString:@"reply:"] ||
-        [selName containsString:@"handler:"]) {
-      NSXPCConnection* conn = [NSXPCConnection currentConnection];
-      if (conn) [conn invalidate];
-    }
+    // Unknown selector or unsupported reply block shape: always close the
+    // connection so callers never hang regardless of selector spelling.
+    NSXPCConnection* conn = [NSXPCConnection currentConnection];
+    if (conn) [conn invalidate];
   }
 }
 
@@ -884,13 +914,21 @@ static void reader_loop(IdroidCellularService* service) {
     struct Value v;
     BOOL ok = wait_cellular(seen_gen, 60000, &v);
     if (!ok) {
+      if (errno == ENOENT || errno == EPERM) {
+        // Unsupported guest (e.g. Wi-Fi-only iPad) or unauthorized caller: exit
+        // cleanly (KeepAlive.SuccessfulExit=false prevents respawn spinning).
+        _exit(0);
+      }
       if (errno == ENOTSUP) {
         if (!read_cellular(&v)) {
+          if (errno == ENOENT || errno == EPERM) _exit(0);
           sleep(2);
           continue;
         }
         sleep(1);
       } else {
+        // Back off briefly on unexpected errors so the loop never busy-spins.
+        if (errno != EAGAIN && errno != EINTR) sleep(1);
         continue;
       }
     }

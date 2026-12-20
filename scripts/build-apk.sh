@@ -210,9 +210,7 @@ fi
 mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-pkgclient \
               build/guest-installer/idroid-map-snapshot.dylib build/guest-installer/idroid-sensors.dylib \
-              build/guest-dns/idroid-dns build/guest-location/idroid-location \
-              build/guest-cellular/idroid-cellular \
-              build/guest-cellular/idroid-cellular-compat.dylib; do
+              build/guest-dns/idroid-dns build/guest-location/idroid-location; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else
@@ -220,6 +218,16 @@ for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+mkdir -p "$O/assets/daemons-phone"
+for daemon in build/guest-cellular/idroid-cellular \
+              build/guest-cellular/idroid-cellular-compat.dylib; do
+  if [ -f "$daemon" ]; then
+    cp "$daemon" "$O/assets/daemons-phone/"
+  else
+    echo "build-apk.sh: no $daemon"
+  fi
+done
+(cd "$O" && zip -q -r base.apk assets/daemons-phone)
 mkdir -p "$O/assets/daemons-mac"
 if [ -f build/guest-dns/idroid-dns-mac ]; then
   cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"

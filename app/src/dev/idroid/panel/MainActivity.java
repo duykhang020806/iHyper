@@ -1141,7 +1141,7 @@ public final class MainActivity extends Activity {
         if (Device.current(this) == Device.PHONE) motionLink = MotionLink.start(this);
         if (Device.current(this).ios()) {
             LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
-            CellularLink.onPermissionChanged(this);
+            if (Device.current(this) == Device.PHONE) CellularLink.onPermissionChanged(this);
         }
         // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
         if (Device.current(this).ios()) SendToAndroid.start(this);
@@ -1272,8 +1272,9 @@ public final class MainActivity extends Activity {
                 if (Device.current(this) == Device.PHONE) CellularLink.ask(this);
             } else if (Device.current(this) == Device.MAC)
                 WifiLink.refresh();
-        } else if (request == CellularLink.REQUEST)
-            CellularLink.onPermissionChanged(this);
+        } else if (request == CellularLink.REQUEST) {
+            if (Device.current(this) == Device.PHONE) CellularLink.onPermissionChanged(this);
+        }
         else if (request == BluetoothPower.PERMISSION)
             bluetooth.permissionResult(results.length > 0);
         else if (request == BluetoothPairing.PERMISSION)

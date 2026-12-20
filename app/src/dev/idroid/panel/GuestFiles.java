@@ -66,6 +66,13 @@ final class GuestFiles {
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
+        if (device == Device.PHONE) {
+            copyCached(c, "assets/daemons-phone/", new File(root, "usr/libexec"));
+        } else {
+            // Remove stale phone-only cellular files so fwprep unregisters the job on iPad.
+            new File(root, "usr/libexec/idroid-cellular").delete();
+            new File(root, "usr/libexec/idroid-cellular-compat.dylib").delete();
+        }
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         appCryptex(c, root, device);
         // With the launch daemons of the bootstrap's packages where that setting is on: a

@@ -127,6 +127,10 @@ final class CellularLink {
     }
 
     static synchronized void start(Context c) {
+        if (Device.current(c) != Device.PHONE) {
+            stop();
+            return;
+        }
         if (instance == null) instance = new CellularLink(c.getApplicationContext());
         instance.begin();
     }
@@ -135,8 +139,9 @@ final class CellularLink {
         if (instance != null) instance.shutdown();
     }
 
-    /** Asks once for optional READ_PHONE_STATE on telephony-capable devices; denial is remembered cleanly. */
+    /** Asks once for optional READ_PHONE_STATE on telephony-capable iPhones; denial is remembered cleanly. */
     static void ask(android.app.Activity a) {
+        if (Device.current(a) != Device.PHONE) return;
         if (!a.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) return;
         if (hasReadPhoneState(a)) return;
         android.content.SharedPreferences prefs = a.getSharedPreferences("panel", Context.MODE_PRIVATE);
@@ -147,17 +152,31 @@ final class CellularLink {
 
     /** Re-checks permission, airplane mode, mobile data, and active subscriptions. */
     static void onPermissionChanged(Context c) {
+        if (Device.current(c) != Device.PHONE) {
+            stop();
+            return;
+        }
         CellularLink link;
         synchronized (CellularLink.class) {
             if (instance == null) instance = new CellularLink(c.getApplicationContext());
             link = instance;
         }
         link.begin();
-        link.refreshAirplaneMode();
-        link.refreshMobileDataEnabled();
-        link.registerSubscriptionsListener();
-        link.refreshSubscriptions();
-        link.publish();
+        final int gen;
+        synchronized (link.lock) {
+            if (!link.started) return;
+            gen = link.sessionGen;
+        }
+        link.executor.execute(() -> {
+            synchronized (link.lock) {
+                if (!link.started || link.sessionGen != gen) return;
+            }
+            link.refreshAirplaneMode();
+            link.refreshMobileDataEnabled();
+            link.registerSubscriptionsListener(gen);
+            link.refreshSubscriptions(gen);
+            link.publish();
+        });
     }
 
     static boolean hasReadPhoneState(Context c) {
@@ -204,18 +223,27 @@ final class CellularLink {
     }
 
     private void begin() {
+        final int gen;
         synchronized (lock) {
             if (started) return;
             started = true;
-            sessionGen++;
+            gen = ++sessionGen;
         }
         registerAirplaneReceiver();
         registerNetworkCallback();
         refreshAirplaneMode();
         refreshMobileDataEnabled();
-        registerSubscriptionsListener();
-        refreshSubscriptions();
-        publish();
+        // Always construct/register OnSubscriptionsChangedListener and legacy
+        // PhoneStateListener on the main Looper thread (Kernel.boot runs on a
+        // plain background thread with no Looper).
+        executor.execute(() -> {
+            synchronized (lock) {
+                if (!started || sessionGen != gen) return;
+            }
+            registerSubscriptionsListener(gen);
+            refreshSubscriptions(gen);
+            publish();
+        });
     }
 
     private void registerAirplaneReceiver() {
@@ -315,39 +343,51 @@ final class CellularLink {
         publish();
     }
 
-    private void registerSubscriptionsListener() {
+    private void registerSubscriptionsListener(final int gen) {
         if (!hasReadPhoneState(app)) return;
         synchronized (lock) {
-            if (subListener != null) return;
+            if (!started || sessionGen != gen || subListener != null) return;
         }
         SubscriptionManager sm = app.getSystemService(SubscriptionManager.class);
         if (sm == null) return;
-        SubscriptionManager.OnSubscriptionsChangedListener listener =
-                new SubscriptionManager.OnSubscriptionsChangedListener() {
-            @Override
-            public void onSubscriptionsChanged() {
-                refreshMobileDataEnabled();
-                refreshSubscriptions();
-                publish();
-            }
-        };
         try {
+            SubscriptionManager.OnSubscriptionsChangedListener listener =
+                    new SubscriptionManager.OnSubscriptionsChangedListener() {
+                @Override
+                public void onSubscriptionsChanged() {
+                    synchronized (lock) {
+                        if (!started || sessionGen != gen) return;
+                    }
+                    refreshMobileDataEnabled();
+                    refreshSubscriptions(gen);
+                    publish();
+                }
+            };
             if (Build.VERSION.SDK_INT >= 30) {
                 sm.addOnSubscriptionsChangedListener(executor, listener);
             } else {
                 sm.addOnSubscriptionsChangedListener(listener);
             }
+            boolean retired;
             synchronized (lock) {
-                subListener = listener;
+                retired = !started || sessionGen != gen;
+                if (!retired) subListener = listener;
+            }
+            if (retired) {
+                try { sm.removeOnSubscriptionsChangedListener(listener); } catch (RuntimeException ignored) {}
             }
         } catch (RuntimeException e) {
             Log.w(TAG, "cellular: subscription listener unavailable: " + e.getMessage());
         }
     }
 
-    private void refreshSubscriptions() {
+    private void refreshSubscriptions(final int gen) {
+        synchronized (lock) {
+            if (!started || sessionGen != gen) return;
+        }
         if (!hasReadPhoneState(app)) {
             synchronized (lock) {
+                if (!started || sessionGen != gen) return;
                 activeSimCount = 0;
                 defaultDataSlot = -1;
                 defaultVoiceSlot = -1;
@@ -379,6 +419,7 @@ final class CellularLink {
         int voiceSubId = SubscriptionManager.getDefaultVoiceSubscriptionId();
 
         synchronized (lock) {
+            if (!started || sessionGen != gen) return;
             clearCallbacksLocked(tm);
             for (SlotState s : slots) {
                 s.subId = SubscriptionManager.INVALID_SUBSCRIPTION_ID;
