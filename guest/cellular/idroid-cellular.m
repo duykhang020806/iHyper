@@ -337,19 +337,14 @@ static void log_class_layout(const char* name) {
   cell_log("%s", info.UTF8String);
 }
 
-static id wrap_response(NSString* reqClsName, id value, NSString* key) {
-  if (!value) return nil;
-  if ([reqClsName hasSuffix:@"Request"]) {
-    NSString* respName = [[reqClsName substringToIndex:reqClsName.length - 7]
-        stringByAppendingString:@"Response"];
-    Class respCls = NSClassFromString(respName);
-    if (respCls) {
-      id resp = [[respCls alloc] init];
-      if (resp && key) safe_kvc(resp, value, key);
-      if (resp) return resp;
-    }
-  }
-  return value;
+static id make_response(NSString* respClsName, NSString* initSelName, id arg) {
+  if (!arg) return nil;
+  Class respCls = NSClassFromString(respClsName);
+  if (!respCls) return nil;
+  SEL sel = NSSelectorFromString(initSelName);
+  if (![respCls instancesRespondToSelector:sel]) return nil;
+  id raw = [respCls alloc];
+  return ((id (*)(id, SEL, id))objc_msgSend)(raw, sel, arg);
 }
 
 static NSInteger slot_from_request(id req, const struct Report* r) {
@@ -552,50 +547,35 @@ static NSInteger slot_from_request(id req, const struct Report* r) {
 
   if ([clsName isEqualToString:@"CTXPCGetSignalStrengthInfoRequest"]) {
     id inner = make_signal_strength(s);
-    if (completion) completion(wrap_response(clsName, inner, @"signalInfo"), nil);
+    id resp = make_response(@"CTXPCGetSignalStrengthInfoResponse", @"initWithSignalStrengthInfo:", inner);
+    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
     return;
   }
   if ([clsName isEqualToString:@"CTXPCGetOperatorNameRequest"]) {
     NSString* carrier = carrier_of(s);
-    if (completion) completion(wrap_response(clsName, carrier, @"operatorName"), nil);
+    id resp = make_response(@"CTXPCGetOperatorNameResponse", @"initWithOperatorName:", carrier);
+    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
     return;
   }
   if ([clsName isEqualToString:@"CTXPCGetRegistrationStatusRequest"]) {
     NSString* st = !inService ? @"kCTRegistrationStatusNotRegistered"
                    : s->roaming ? @"kCTRegistrationStatusRegisteredRoaming"
                    : @"kCTRegistrationStatusRegisteredHome";
-    if (completion) completion(wrap_response(clsName, st, @"status"), nil);
-    return;
-  }
-  if ([clsName isEqualToString:@"CTXPCSimStatusRequest"]) {
-    NSString* st = sim_status_of(s);
-    if (completion) completion(wrap_response(clsName, st, @"status"), nil);
+    id resp = make_response(@"CTXPCGetRegistrationStatusResponse", @"initWithStatus:", st);
+    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
     return;
   }
   if ([clsName isEqualToString:@"CTXPCGetRadioAccessTechnologyRequest"]) {
     NSString* rat = rat_of(s->network_tech);
-    if (completion) completion(wrap_response(clsName, rat, @"rat"), nil);
-    return;
-  }
-  if ([clsName isEqualToString:@"CTXPCShortLabelRequest"]) {
-    NSString* c = carrier_of(s);
-    NSString* shortLabel = c.length ? [c substringToIndex:1] : @"";
-    if (completion) completion(wrap_response(clsName, shortLabel, @"shortLabel"), nil);
+    id resp = make_response(@"CTXPCGetRadioAccessTechnologyResponse", @"initWithRAT:", rat);
+    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
     return;
   }
   if ([clsName isEqualToString:@"CTXPCGetDefaultVoiceRequest"]) {
     int vs = (v.report.default_voice_slot == 1) ? 1 : 0;
     id ctx = make_context(vs, &v.report.slots[vs], &v.report);
-    if (completion) completion(wrap_response(clsName, ctx, @"context"), nil);
-    return;
-  }
-  if ([clsName containsString:@"SubscriptionInfo"]) {
-    if (completion) completion(make_subscription_info(&v.report), nil);
-    return;
-  }
-  if ([clsName containsString:@"DataStatus"]) {
-    int ds = (v.report.default_data_slot == 1) ? 1 : 0;
-    if (completion) completion(make_data_status(&v.report, &v.report.slots[ds]), nil);
+    id resp = make_response(@"CTXPCGetDefaultVoiceResponse", @"initWithContext:", ctx);
+    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
     return;
   }
   if (completion) completion(nil, unsupported_error(_cmd));
