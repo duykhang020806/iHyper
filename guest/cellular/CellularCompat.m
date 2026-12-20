@@ -110,6 +110,15 @@ static void safe_set(id obj, id val, const char* key) {
   }
 }
 
+static id safe_get(id obj, const char* key) {
+  if (!obj || !key) return nil;
+  @try {
+    return [obj valueForKey:[NSString stringWithUTF8String:key]];
+  } @catch (NSException* e) {
+    return nil;
+  }
+}
+
 static BOOL my_isDualSIMEnabled(id self, SEL _cmd) {
   (void)_cmd;
   id s1 = safe_get(self, "_slot1SubscriptionContext");
@@ -131,15 +140,6 @@ static id my_st_init(id self, SEL _cmd) {
     safe_set(r, @NO, "_suppressesCellDataIndicator");
   }
   return r;
-}
-
-static id safe_get(id obj, const char* key) {
-  if (!obj || !key) return nil;
-  @try {
-    return [obj valueForKey:[NSString stringWithUTF8String:key]];
-  } @catch (NSException* e) {
-    return nil;
-  }
 }
 
 static void inspect_springboard_telephony(void) {
