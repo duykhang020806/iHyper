@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v34\n"
+const launchdPruneVersion = "p1-2-v35\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -789,6 +789,13 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex bool) {
 			if watch || label != "com.apple.weatherd" {
 				delete(job, "LaunchEvents")
 			}
+			// registry.go strips filesystems:e-apfs so usermanagerd boots on the single Data
+			// volume; spaceattributiond is the only daemon gated on filesystems:e-apfs, and
+			// without it Settings > General > iPhone Storage fails with "Unable to load app
+			// storage detail".
+			if label == "com.apple.spaceattributiond" {
+				delete(job, "_LimitLoadToDeviceTree")
+			}
 		}
 	}
 	if appex, ok := doc["AppExtensions"].(map[string]any); ok {
@@ -843,7 +850,7 @@ func cellularJob() map[string]any {
 }
 
 // Bump whenever installerJob, locationJob, cellularJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v3"
+const ownJobsStampVersion = "own-v2"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
@@ -1077,6 +1084,9 @@ func jobCmd(args []string) (result error) {
 		}
 		if err := seedAirPlayClock(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot set AirPlay's network clock: %v\n", err)
+		}
+		if err := seedManagedGlobalPrefs(*root, false); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set managed global preferences: %v\n", err)
 		}
 	}
 	if err := ensureOwnJobs(*root); err != nil {
