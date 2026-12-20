@@ -119,20 +119,29 @@ static BOOL is_control_center_visible(void) {
   if (![ccCls respondsToSelector:selShared]) return NO;
   id cc = ((id (*)(id, SEL))objc_msgSend)(ccCls, selShared);
   if (!cc) return NO;
-  SEL selPresented = sel_registerName("isPresented");
-  if ([cc respondsToSelector:selPresented] &&
-      ((BOOL (*)(id, SEL))objc_msgSend)(cc, selPresented))
-    return YES;
-  SEL selVisible = sel_registerName("isVisible");
-  if ([cc respondsToSelector:selVisible] &&
-      ((BOOL (*)(id, SEL))objc_msgSend)(cc, selVisible))
-    return YES;
+  static const char* kSels[] = {"isPresentedOrTransitioning", "isPresented",
+                                "isVisible", "isPresenting"};
+  for (size_t i = 0; i < sizeof(kSels) / sizeof(kSels[0]); ++i) {
+    SEL s = sel_registerName(kSels[i]);
+    if ([cc respondsToSelector:s] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(cc, s)) {
+      return YES;
+    }
+  }
   return NO;
 }
 
+static BOOL is_cc_status_bar_expanded_leading(id view) {
+  if (!view) return NO;
+  SEL selLeading = sel_registerName("leadingState");
+  if (![view respondsToSelector:selLeading]) return NO;
+  long state = ((long (*)(id, SEL))objc_msgSend)(view, selLeading);
+  return state != 0;
+}
+
 static BOOL should_hide_cc_status_bar(id view) {
-  return is_dual_sim_active() && is_control_center_visible() &&
-         is_inside_cc_header(view);
+  if (!is_dual_sim_active() || !is_inside_cc_header(view)) return NO;
+  return is_control_center_visible() || is_cc_status_bar_expanded_leading(view);
 }
 
 static void apply_cc_status_bar_hidden(id view, BOOL hidden) {
