@@ -223,7 +223,8 @@ static void safe_kvc(id obj, id value, NSString* key) {
   @try {
     [obj setValue:value forKey:key];
   } @catch (NSException* e) {
-    (void)e;
+    cell_log("kvc fail %s.%s: %s", NSStringFromClass([obj class]).UTF8String,
+             key.UTF8String, e.name.UTF8String);
   }
 }
 
@@ -364,10 +365,16 @@ static void log_class_layout(const char* name) {
   NSMutableString* info = [NSMutableString stringWithFormat:@"cls %s:", name];
   unsigned int pcount = 0;
   objc_property_t* props = class_copyPropertyList(cls, &pcount);
-  for (unsigned int i = 0; i < pcount && i < 8; i++) {
+  for (unsigned int i = 0; i < pcount && i < 16; i++) {
     [info appendFormat:@" %s", property_getName(props[i])];
   }
   free(props);
+  unsigned int icount = 0;
+  Ivar* ivars = class_copyIvarList(cls, &icount);
+  for (unsigned int i = 0; i < icount && i < 16; i++) {
+    [info appendFormat:@" {%s}", ivar_getName(ivars[i])];
+  }
+  free(ivars);
   unsigned int mcount = 0;
   Method* methods = class_copyMethodList(cls, &mcount);
   for (unsigned int i = 0; i < mcount; i++) {
@@ -755,12 +762,14 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
     if (i == 0 && conn.processIdentifier < 100) {
       id info = make_signal_strength(slot);
       id ds = make_display_status(slot, &v.report);
-      cell_log("sample pid=%d slot0 sim=%s ctx=%s sig=%s ds=%s",
+      id dataSt = make_data_status(&v.report, slot);
+      cell_log("sample pid=%d slot0 sim=%s ctx=%s sig=%s ds=%s data=%s",
                conn.processIdentifier,
                sim_status_of(slot).UTF8String,
                [[ctx description] UTF8String] ?: "?",
                [[info description] UTF8String] ?: "?",
-               [[ds description] UTF8String] ?: "?");
+               [[ds description] UTF8String] ?: "?",
+               [[dataSt description] UTF8String] ?: "?");
     }
     if ([sels containsObject:@"dataStatus:dataStatusInfo:"]) {
       SEL s = NSSelectorFromString(@"dataStatus:dataStatusInfo:");
