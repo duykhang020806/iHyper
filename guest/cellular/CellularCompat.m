@@ -1,114 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Minimal read-only cellular compatibility adapter loaded ONLY into Preferences.app
-// and SpringBoard.app via DYLD_INSERT_LIBRARIES (kernel/proc.cpp), following the
+// Minimal read-only cellular status-bar compatibility adapter loaded ONLY into
+// SpringBoard.app via DYLD_INSERT_LIBRARIES (kernel/proc.cpp), following the
 // same pattern as guest/maps/MapSnapshot.m (idroid-map-snapshot.dylib).
 //
 // Strictly scoped:
-//   - Interposes MGCopyAnswer / MGGetBoolAnswer ONLY for the capability key
-//     "cellular-data" (returning YES so native Settings -> Cellular reflects the
-//     host's active cellular capability, since tools/fwprep/registry.go drops the
-//     baseband node to keep the proprietary CommCenter from hanging).
-//   - Every other MobileGestalt key (including has-baseband, IMEI, MEID, serial,
-//     UDID, ECID, ICCID, IMSI) is passed straight through untouched.
-//   - Zero hardcoded binary offsets; zero firmware-version-specific patches.
-//   - Logs SpringBoard's STTelephonyStateProvider live state once to
-//     /private/var/log/idroid-cellular-sb.log to diagnose SOS vs Dual-SIM bars.
+//   - Does NOT touch Preferences.app or MobileGestalt ("cellular-data",
+//     "has-baseband", IMEI, MEID, serial, UDID, IMSI, ICCID are all untouched).
+//     The incomplete Settings -> Cellular entry remains disabled in this PR.
+//   - Derives STTelephonyStateProvider.isDualSIMEnabled dynamically from the
+//     real _slot1SubscriptionContext and _slot2SubscriptionContext populated by
+//     idroid-cellular from Android's CellularLink state.
+//   - Keeps _cachedDualSIMEnabled synchronized with the live slot count and
+//     invalidates Control Center header/status-bar layout on main thread when
+//     the single/dual-SIM state transitions (0 <-> 1 <-> 2 SIMs), using native
+//     UIKit invalidation (no hardcoded coordinates or pixel offsets).
+//   - Clears _cachedRadioModuleDead / indicator suppression flags so SpringBoard
+//     displays real single/dual-SIM signal bars and carrier names instead of SOS.
 #import <Foundation/Foundation.h>
-#include <dlfcn.h>
-#include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
-#include <stdarg.h>
-#include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 
-extern CFTypeRef MGCopyAnswer(CFStringRef question) __attribute__((weak_import));
-extern Boolean MGGetBoolAnswer(CFStringRef question) __attribute__((weak_import));
-extern Boolean MobileGestalt_get_cellularDataCapability(void) __attribute__((weak_import));
-
-static void pref_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-static void pref_log(const char* fmt, ...) {
-  char buf[512];
-  va_list ap;
-  va_start(ap, fmt);
-  int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
-  va_end(ap);
-  if (n <= 0) return;
-  if ((size_t)n >= sizeof(buf) - 1) n = (int)(sizeof(buf) - 2);
-  buf[n++] = '\n';
-  int fd = open("/private/var/log/idroid-cellular-pref.log",
-                O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-  if (fd >= 0) {
-    (void)write(fd, buf, (size_t)n);
-    close(fd);
-  }
-}
-
-static void sb_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-static void sb_log(const char* fmt, ...) {
-  char buf[1024];
-  va_list ap;
-  va_start(ap, fmt);
-  int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
-  va_end(ap);
-  if (n <= 0) return;
-  if ((size_t)n >= sizeof(buf) - 1) n = (int)(sizeof(buf) - 2);
-  buf[n++] = '\n';
-  int fd = open("/private/var/log/idroid-cellular-sb.log",
-                O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-  if (fd >= 0) {
-    (void)write(fd, buf, (size_t)n);
-    close(fd);
-  }
-}
-
-static BOOL is_cellular_data_key(CFStringRef q) {
-  if (!q) return NO;
-  return CFStringCompare(q, CFSTR("cellular-data"), 0) == kCFCompareEqualTo;
-}
-
-static CFTypeRef my_MGCopyAnswer(CFStringRef question) {
-  if (is_cellular_data_key(question)) return kCFBooleanTrue;
-  if (MGCopyAnswer) return MGCopyAnswer(question);
-  return NULL;
-}
-
-static Boolean my_MGGetBoolAnswer(CFStringRef question) {
-  if (is_cellular_data_key(question)) return true;
-  if (MGGetBoolAnswer) return MGGetBoolAnswer(question);
-  return false;
-}
-
-static Boolean my_MobileGestalt_get_cellularDataCapability(void) {
-  return true;
-}
-
-struct interpose_pair {
-  const void* replacement;
-  const void* replacee;
-};
-
-__attribute__((used, section("__DATA,__interpose")))
-static const struct interpose_pair kInterpose[] = {
-    {(const void*)my_MGCopyAnswer, (const void*)MGCopyAnswer},
-    {(const void*)my_MGGetBoolAnswer, (const void*)MGGetBoolAnswer},
-    {(const void*)my_MobileGestalt_get_cellularDataCapability,
-     (const void*)MobileGestalt_get_cellularDataCapability},
-};
-
-static id g_sb_provider = nil;
 static IMP g_orig_st_init = NULL;
-
-static void safe_set(id obj, id val, const char* key) {
-  if (!obj || !val || !key) return;
-  @try {
-    [obj setValue:val forKey:[NSString stringWithUTF8String:key]];
-  } @catch (NSException* e) {
-    (void)e;
-  }
-}
+static int g_last_dual_sim_state = -1; // -1 = uninitialized, 0 = single/none, 1 = dual
 
 static id safe_get(id obj, const char* key) {
   if (!obj || !key) return nil;
@@ -119,77 +34,151 @@ static id safe_get(id obj, const char* key) {
   }
 }
 
-static BOOL my_isDualSIMEnabled(id self, SEL _cmd) {
-  (void)_cmd;
+static void safe_set(id obj, id val, const char* key) {
+  if (!obj || !val || !key) return;
+  @try {
+    [obj setValue:val forKey:[NSString stringWithUTF8String:key]];
+  } @catch (NSException* e) {
+    (void)e;
+  }
+}
+
+static BOOL read_bool_ivar(id obj, const char* ivar_name, BOOL* found) {
+  if (found) *found = NO;
+  if (!obj || !ivar_name) return NO;
+  Ivar iv = class_getInstanceVariable(object_getClass(obj), ivar_name);
+  if (!iv) return NO;
+  const char* enc = ivar_getTypeEncoding(iv);
+  if (!enc || (enc[0] != 'B' && enc[0] != 'c')) return NO;
+  if (found) *found = YES;
+  ptrdiff_t off = ivar_getOffset(iv);
+  return *((BOOL*)((char*)(__bridge void*)obj + off)) != 0;
+}
+
+static void write_bool_ivar(id obj, const char* ivar_name, BOOL value) {
+  if (!obj || !ivar_name) return;
+  Ivar iv = class_getInstanceVariable(object_getClass(obj), ivar_name);
+  if (!iv) return;
+  const char* enc = ivar_getTypeEncoding(iv);
+  if (!enc || (enc[0] != 'B' && enc[0] != 'c')) return;
+  ptrdiff_t off = ivar_getOffset(iv);
+  *((BOOL*)((char*)(__bridge void*)obj + off)) = value ? 1 : 0;
+}
+
+static BOOL is_subclass_of(Class cls, Class target) {
+  if (!cls || !target) return NO;
+  for (Class c = cls; c; c = class_getSuperclass(c)) {
+    if (c == target) return YES;
+  }
+  return NO;
+}
+
+static void invalidate_cc_layout_recursive(id view, Class pocketCls,
+                                           Class statusCls, Class scrollCls) {
+  if (!view) return;
+  Class cls = object_getClass(view);
+  SEL selInvalidate = sel_registerName("invalidateIntrinsicContentSize");
+  SEL selSetNeeds = sel_registerName("setNeedsLayout");
+  SEL selSuperview = sel_registerName("superview");
+  SEL selSubviews = sel_registerName("subviews");
+
+  if ((pocketCls && is_subclass_of(cls, pocketCls)) ||
+      (statusCls && is_subclass_of(cls, statusCls))) {
+    if ([view respondsToSelector:selInvalidate])
+      ((void (*)(id, SEL))objc_msgSend)(view, selInvalidate);
+    if ([view respondsToSelector:selSetNeeds])
+      ((void (*)(id, SEL))objc_msgSend)(view, selSetNeeds);
+    if ([view respondsToSelector:selSuperview]) {
+      id parent = ((id (*)(id, SEL))objc_msgSend)(view, selSuperview);
+      if (parent && [parent respondsToSelector:selSetNeeds])
+        ((void (*)(id, SEL))objc_msgSend)(parent, selSetNeeds);
+    }
+  } else if (scrollCls && is_subclass_of(cls, scrollCls)) {
+    if ([view respondsToSelector:selSetNeeds])
+      ((void (*)(id, SEL))objc_msgSend)(view, selSetNeeds);
+  }
+
+  if (![view respondsToSelector:selSubviews]) return;
+  NSArray* subs = ((id (*)(id, SEL))objc_msgSend)(view, selSubviews);
+  if (![subs isKindOfClass:[NSArray class]]) return;
+  for (id sub in subs) {
+    invalidate_cc_layout_recursive(sub, pocketCls, statusCls, scrollCls);
+  }
+}
+
+static void schedule_cc_layout_invalidation(void) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    Class appCls = objc_lookUpClass("UIApplication");
+    if (!appCls) return;
+    SEL selShared = sel_registerName("sharedApplication");
+    if (![appCls respondsToSelector:selShared]) return;
+    id app = ((id (*)(id, SEL))objc_msgSend)(appCls, selShared);
+    if (!app) return;
+
+    Class pocketCls = objc_lookUpClass("CCUIHeaderPocketView");
+    Class statusCls = objc_lookUpClass("CCUIStatusBar");
+    Class scrollCls = objc_lookUpClass("UIScrollView");
+    if (!pocketCls && !statusCls) return;
+
+    SEL selScenes = sel_registerName("connectedScenes");
+    SEL selWindows = sel_registerName("windows");
+    if ([app respondsToSelector:selScenes]) {
+      NSSet* scenes = ((id (*)(id, SEL))objc_msgSend)(app, selScenes);
+      for (id scene in scenes) {
+        if (![scene respondsToSelector:selWindows]) continue;
+        NSArray* wins = ((id (*)(id, SEL))objc_msgSend)(scene, selWindows);
+        for (id win in wins) {
+          invalidate_cc_layout_recursive(win, pocketCls, statusCls, scrollCls);
+        }
+      }
+    }
+  });
+}
+
+static BOOL sync_dual_sim_state(id self) {
   id s1 = safe_get(self, "_slot1SubscriptionContext");
   id s2 = safe_get(self, "_slot2SubscriptionContext");
-  return (s1 != nil && s2 != nil);
+  BOOL dual = (s1 != nil && s2 != nil);
+
+  BOOL found = NO;
+  BOOL cached = read_bool_ivar(self, "_cachedDualSIMEnabled", &found);
+  if (found && cached != dual) {
+    write_bool_ivar(self, "_cachedDualSIMEnabled", dual);
+  }
+
+  int state = dual ? 1 : 0;
+  int prev = __atomic_exchange_n(&g_last_dual_sim_state, state, __ATOMIC_ACQ_REL);
+  if (prev != state) {
+    schedule_cc_layout_invalidation();
+  }
+  return dual;
+}
+
+static BOOL my_isDualSIMEnabled(id self, SEL _cmd) {
+  (void)_cmd;
+  return sync_dual_sim_state(self);
 }
 
 static id my_st_init(id self, SEL _cmd) {
   id r = ((id (*)(id, SEL))g_orig_st_init)(self, _cmd);
   if (r) {
-    if (!g_sb_provider) g_sb_provider = r;
-    // Reflect real host cellular radio state without permanently forcing dual-SIM:
-    // isDualSIMEnabled dynamically checks both _slot1SubscriptionContext and
-    // _slot2SubscriptionContext populated from the host.
     safe_set(r, @YES, "_containsCellularRadio");
     safe_set(r, @NO, "_cachedRadioModuleDead");
     safe_set(r, @0, "_cachedSuppressesCellDataIndicator");
     safe_set(r, @0, "_cachedSuppressesCellIndicators");
     safe_set(r, @NO, "_suppressesCellDataIndicator");
+    sync_dual_sim_state(r);
   }
   return r;
 }
 
-static void inspect_springboard_telephony(void) {
-  Class cls = objc_lookUpClass("STTelephonyStateProvider");
-  if (!cls) {
-    sb_log("STTelephonyStateProvider: missing");
-    return;
-  }
-  id sp = g_sb_provider;
-  if (!sp) {
-    sb_log("STTelephonyStateProvider instance: not captured yet");
-    return;
-  }
-  sb_log("ST_state radioDead=%s hasCell=%s dualSIM_method=%d hasRadio=%s suppData=%s suppCell=%s",
-         [[safe_get(sp, "_cachedRadioModuleDead") description] UTF8String] ?: "?",
-         [[safe_get(sp, "_hasCellularTelephony") description] UTF8String] ?: "?",
-         (int)my_isDualSIMEnabled(sp, NULL),
-         [[safe_get(sp, "_containsCellularRadio") description] UTF8String] ?: "?",
-         [[safe_get(sp, "_cachedSuppressesCellDataIndicator") description] UTF8String] ?: "?",
-         [[safe_get(sp, "_cachedSuppressesCellIndicators") description] UTF8String] ?: "?");
-  sb_log("ST_slot1=%s", [[safe_get(sp, "_slot1SubscriptionContext") description] UTF8String] ?: "nil");
-  sb_log("ST_slot2=%s", [[safe_get(sp, "_slot2SubscriptionContext") description] UTF8String] ?: "nil");
-}
-
 __attribute__((constructor)) static void installCellularCompat(void) {
   const char* name = getprogname();
-  if (!name) return;
-  if (strcmp(name, "Preferences") == 0) {
-    unlink("/private/var/log/idroid-cellular-pref.log");
-    pref_log("loaded in Preferences: direct_cap=%d",
-             MobileGestalt_get_cellularDataCapability ? (int)MobileGestalt_get_cellularDataCapability() : -1);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-                     Class c = objc_lookUpClass("PSUICellularController");
-                     pref_log("PSUICellularController=%s", c ? "loaded" : "missing");
-                   });
-    return;
-  }
-  if (strcmp(name, "SpringBoard") == 0) {
-    unlink("/private/var/log/idroid-cellular-sb.log");
-    Class cls = objc_lookUpClass("STTelephonyStateProvider");
-    if (cls) {
-      Method m = class_getInstanceMethod(cls, sel_registerName("init"));
-      if (m) g_orig_st_init = method_setImplementation(m, (IMP)my_st_init);
-      Method dm = class_getInstanceMethod(cls, sel_registerName("isDualSIMEnabled"));
-      if (dm) method_setImplementation(dm, (IMP)my_isDualSIMEnabled);
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-                     inspect_springboard_telephony();
-                   });
-  }
+  if (!name || strcmp(name, "SpringBoard") != 0) return;
+  Class cls = objc_lookUpClass("STTelephonyStateProvider");
+  if (!cls) return;
+  Method m = class_getInstanceMethod(cls, sel_registerName("init"));
+  if (m) g_orig_st_init = method_setImplementation(m, (IMP)my_st_init);
+  Method dm = class_getInstanceMethod(cls, sel_registerName("isDualSIMEnabled"));
+  if (dm) method_setImplementation(dm, (IMP)my_isDualSIMEnabled);
 }
