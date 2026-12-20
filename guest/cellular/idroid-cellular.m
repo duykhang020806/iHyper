@@ -296,19 +296,23 @@ static id make_data_status(const struct Report* r, const struct SimSlot* s) {
   BOOL dataOn = (r->flags & kFlagMobileDataEnabled) != 0;
   BOOL active = attached && dataOn && s->is_data_sim && (r->flags & kFlagCellularActive);
   safe_kvc(obj, @(attached), @"attached");
-  safe_kvc(obj, @(active), @"dataPlanSignalingReductionOverride");
+  safe_kvc(obj, @(attached && !s->roaming), @"inHomeCountry");
   safe_kvc(obj, @(s->roaming != 0), @"roamAllowed");
-  safe_kvc(obj, @(active), @"dataSim");
+  safe_kvc(obj, @(s->is_data_sim != 0), @"dataSim");
+  safe_kvc(obj, @(attached && dataOn), @"cellularDataPossible");
+  safe_kvc(obj, @(active), @"dataPlanSignalingReductionOverride");
   int indicator = 0;
+  int radioTech = 0;
   switch (s->network_tech) {
-    case kTech5G: indicator = 12; break;  // NR
-    case kTech4G: indicator = 7; break;   // LTE
-    case kTech3G: indicator = 4; break;   // 3G
-    case kTech2G: indicator = 2; break;   // EDGE
-    default: indicator = 0; break;
+    case kTech5G: indicator = 12; radioTech = 10; break;  // NR
+    case kTech4G: indicator = 7; radioTech = 7; break;    // LTE
+    case kTech3G: indicator = 4; radioTech = 3; break;    // 3G
+    case kTech2G: indicator = 2; radioTech = 2; break;    // EDGE
+    default: indicator = 0; radioTech = 0; break;
   }
   safe_kvc(obj, @(indicator), @"indicator");
-  safe_kvc(obj, @(s->dbm != 0 ? 1 : 0), @"reason");
+  safe_kvc(obj, @(radioTech), @"radioTechnology");
+  safe_kvc(obj, @(0), @"reason");
   return obj;
 }
 
@@ -478,6 +482,7 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
 
 @implementation IdroidCellularService {
   NSMutableArray<NSXPCConnection*>* _clients;
+  NSMapTable<NSXPCConnection*, NSSet<NSString*>*>* _clientSels;
   dispatch_queue_t _queue;
   Protocol* _delegateProto;
 }
@@ -485,10 +490,22 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
 - (instancetype)init {
   if ((self = [super init])) {
     _clients = [NSMutableArray array];
+    _clientSels = [NSMapTable weakToStrongObjectsMapTable];
     _queue = dispatch_queue_create("dev.idroid.cellular.xpc", DISPATCH_QUEUE_SERIAL);
     _delegateProto = find_delegate_protocol();
   }
   return self;
+}
+
+- (void)broadcastStateChange {
+  dispatch_async(_queue, ^{
+    for (NSXPCConnection* conn in [self->_clients copy]) {
+      NSSet<NSString*>* sels = [self->_clientSels objectForKey:conn];
+      if (sels && sels.count > 0) {
+        [self pushStateToConnection:conn selectors:sels];
+      }
+    }
+  });
 }
 
 - (void)logRuntimeInterfaces {
@@ -537,6 +554,7 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
     if (!strongSelf || !strongConn) return;
     dispatch_async(strongSelf->_queue, ^{
       [strongSelf->_clients removeObject:strongConn];
+      [strongSelf->_clientSels removeObjectForKey:strongConn];
       cell_log("coretelephony.xpc client disconnected (pid=%d)", strongConn.processIdentifier);
     });
   };
@@ -661,6 +679,10 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
     SEL s = NSSelectorFromString(@"subscriptionInfoDidChange");
     if ([proxy respondsToSelector:s]) ((void (*)(id, SEL))objc_msgSend)(proxy, s);
   }
+  if ([sels containsObject:@"dualSimCapabilityDidChange"]) {
+    SEL s = NSSelectorFromString(@"dualSimCapabilityDidChange");
+    if ([proxy respondsToSelector:s]) ((void (*)(id, SEL))objc_msgSend)(proxy, s);
+  }
   for (int i = 0; i < 2; i++) {
     const struct SimSlot* slot = &v.report.slots[i];
     if (!slot->present) continue;
@@ -670,6 +692,11 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
       SEL s = NSSelectorFromString(@"simStatusDidChange:status:");
       if ([proxy respondsToSelector:s])
         ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, sim_status_of(slot));
+    }
+    if ([sels containsObject:@"servingNetworkChanged:"]) {
+      SEL s = NSSelectorFromString(@"servingNetworkChanged:");
+      if ([proxy respondsToSelector:s])
+        ((void (*)(id, SEL, id))objc_msgSend)(proxy, s, ctx);
     }
     if ([sels containsObject:@"operatorNameChanged:name:"]) {
       SEL s = NSSelectorFromString(@"operatorNameChanged:name:");
@@ -714,6 +741,12 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
       if ([proxy respondsToSelector:s])
         ((void (*)(id, SEL, id))objc_msgSend)(proxy, s, ctx);
     }
+    if (conn.processIdentifier < 100 && conn.processIdentifier > 0 && i == 1) {
+      cell_log("sample pid=%d slot1 sim=%s ctx=%s",
+               conn.processIdentifier,
+               sim_status_of(slot).UTF8String,
+               [[ctx description] UTF8String] ?: "?");
+    }
   }
   cell_log("pushed initial state to pid=%d (%lu sels)", conn.processIdentifier,
            (unsigned long)sels.count);
@@ -737,6 +770,9 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
   NSXPCConnection* conn = [NSXPCConnection currentConnection];
   if (conn && selSet.count > 0) {
     dispatch_async(_queue, ^{
+      NSSet<NSString*>* prev = [self->_clientSels objectForKey:conn];
+      NSSet<NSString*>* merged = prev ? [prev setByAddingObjectsFromSet:selSet] : selSet;
+      [self->_clientSels setObject:merged forKey:conn];
       [self pushStateToConnection:conn selectors:selSet];
     });
   }
@@ -854,7 +890,7 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
 
 @end
 
-static void reader_loop(void) {
+static void reader_loop(IdroidCellularService* service) {
   uint32_t seen_gen = 0;
   BOOL logged_first = NO;
   for (;;) {
@@ -878,6 +914,7 @@ static void reader_loop(void) {
     g_state = v;
     g_has_state = YES;
     pthread_mutex_unlock(&g_state_mu);
+    [service broadcastStateChange];
     if (!logged_first) {
       logged_first = YES;
       cell_log("first report gen=%u active=%u flags=0x%x data=%d voice=%d",
@@ -1033,12 +1070,13 @@ int main(void) {
     log_class_layout("CTXPCServiceSubscriptionInfo");
     log_class_layout("CTXPCSimCommonResultResponse");
     log_class_layout("CTRegistrationDisplayStatus");
+    log_class_layout("CTDataStatus");
     log_matching_ct_classes();
     log_request_methods("CTXPCSimStatusRequest");
     log_request_methods("CTXPCShortLabelRequest");
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-      reader_loop();
+      reader_loop(service);
     });
 
     start_raw_xpc_listener();
