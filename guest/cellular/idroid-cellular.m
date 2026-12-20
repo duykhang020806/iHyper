@@ -359,6 +359,68 @@ static NSInteger slot_from_request(id req, const struct Report* r) {
   return (r->default_data_slot == 1) ? 1 : 0;
 }
 
+static void log_mg_capabilities(void) {
+  void* mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY);
+  if (!mg) {
+    cell_log("MG: dlopen failed");
+    return;
+  }
+  typedef CFTypeRef (*mg_copy_fn)(CFStringRef);
+  mg_copy_fn copy_answer = (mg_copy_fn)dlsym(mg, "MGCopyAnswer");
+  if (!copy_answer) {
+    cell_log("MG: MGCopyAnswer missing");
+    return;
+  }
+  static const char* const kKeys[] = {
+      "cellular-data", "telephony", "sim", "dual-sim", "has-baseband",
+  };
+  for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); i++) {
+    CFStringRef k = CFStringCreateWithCString(NULL, kKeys[i], kCFStringEncodingUTF8);
+    CFTypeRef v = copy_answer(k);
+    CFRelease(k);
+    if (!v) {
+      cell_log("MG %s = nil", kKeys[i]);
+    } else {
+      NSString* desc = [(__bridge id)v description];
+      cell_log("MG %s = %s", kKeys[i], desc.UTF8String);
+      CFRelease(v);
+    }
+  }
+}
+
+static void log_matching_ct_classes(void) {
+  unsigned int count = 0;
+  Class* classes = objc_copyClassList(&count);
+  if (!classes) return;
+  for (unsigned int i = 0; i < count; i++) {
+    const char* name = class_getName(classes[i]);
+    if (!name) continue;
+    if (strncmp(name, "CTXPC", 5) == 0 &&
+        (strstr(name, "SimStatus") || strstr(name, "SIMStatus") || strstr(name, "ShortLabel") ||
+         strstr(name, "StringResp") || strstr(name, "Response"))) {
+      if (strstr(name, "Sim") || strstr(name, "SIM") || strstr(name, "Label") ||
+          strstr(name, "String") || strstr(name, "Operator") || strstr(name, "Signal") ||
+          strstr(name, "Registration") || strstr(name, "Rat")) {
+        cell_log("ct_cls: %s", name);
+      }
+    }
+  }
+  free(classes);
+}
+
+static void log_request_methods(const char* name) {
+  Class cls = NSClassFromString([NSString stringWithUTF8String:name]);
+  if (!cls) return;
+  NSMutableString* info = [NSMutableString stringWithFormat:@"req_cls %s:", name];
+  unsigned int mcount = 0;
+  Method* methods = class_copyMethodList(cls, &mcount);
+  for (unsigned int i = 0; i < mcount && i < 16; i++) {
+    [info appendFormat:@" %s", NSStringFromSelector(method_getName(methods[i])).UTF8String];
+  }
+  free(methods);
+  cell_log("%s", info.UTF8String);
+}
+
 @interface IdroidCellularService : NSObject <NSXPCListenerDelegate>
 @end
 
@@ -525,7 +587,16 @@ static NSInteger slot_from_request(id req, const struct Report* r) {
 }
 
 - (void)registerForNotifications:(id)req completion:(void (^)(NSError* error))completion {
-  cell_log("registerForNotifications: %s", req ? NSStringFromClass([req class]).UTF8String : "nil");
+  if ([req isKindOfClass:[NSArray class]]) {
+    NSMutableString* names = [NSMutableString string];
+    for (id item in (NSArray*)req) {
+      if (names.length) [names appendString:@","];
+      [names appendString:[item description] ?: @"?"];
+    }
+    cell_log("registerForNotifications: [%s]", names.UTF8String);
+  } else {
+    cell_log("registerForNotifications: %s", req ? NSStringFromClass([req class]).UTF8String : "nil");
+  }
   if (completion) completion(nil);
 }
 
@@ -685,8 +756,13 @@ static void start_raw_xpc_listener(void) {
       NSMutableString* keys = [NSMutableString string];
       xpc_dictionary_apply(msg, ^bool(const char* key, xpc_object_t val) {
         if (keys.length) [keys appendString:@","];
-        if (xpc_get_type(val) == XPC_TYPE_STRING) {
+        xpc_type_t t = xpc_get_type(val);
+        if (t == XPC_TYPE_STRING) {
           [keys appendFormat:@"%s=%s", key, xpc_string_get_string_ptr(val)];
+        } else if (t == XPC_TYPE_INT64) {
+          [keys appendFormat:@"%s=%lld", key, (long long)xpc_int64_get_value(val)];
+        } else if (t == XPC_TYPE_UINT64) {
+          [keys appendFormat:@"%s=%llu", key, (unsigned long long)xpc_uint64_get_value(val)];
         } else {
           [keys appendFormat:@"%s", key];
         }
@@ -703,7 +779,22 @@ static void start_raw_xpc_listener(void) {
           BOOL airplane = (v.report.flags & kFlagAirplaneMode) != 0;
           BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
           BOOL dataOn = (v.report.flags & kFlagMobileDataEnabled) != 0;
-          if (strcmp(reqName, "kRegistrationGetProperty") == 0) {
+          if (strcmp(reqName, "kRegisterNotification") == 0) {
+            // Send an immediate real state notification for the subscribed event when possible.
+            const char* evName = xpc_dictionary_get_string(msg, "kEvent");
+            if (evName && strcmp(evName, "kCTEventIndicatorSignalStrength") == 0) {
+              xpc_object_t ev = xpc_dictionary_create(NULL, NULL, 0);
+              xpc_dictionary_set_string(ev, "kEvent", "kCTEventIndicatorSignalStrength");
+              xpc_object_t info = xpc_dictionary_create(NULL, NULL, 0);
+              int bars = inService ? (int)s->signal_level : 0;
+              xpc_dictionary_set_int64(info, "kCTIndicatorsGradedSignalStrength", bars);
+              xpc_dictionary_set_int64(info, "kCTIndicatorsSignalStrengthDisplayValue", bars);
+              xpc_dictionary_set_int64(info, "kCTIndicatorsSignalStrengthMaxDisplayValue", 4);
+              xpc_dictionary_set_int64(info, "kCTIndicatorsRawSignalStrength", s->dbm);
+              xpc_dictionary_set_value(ev, "kCTEventInfo", info);
+              xpc_connection_send_message(peer, ev);
+            }
+          } else if (strcmp(reqName, "kRegistrationGetProperty") == 0) {
             if (xpc_dictionary_get_value(msg, "kRegistrationStatus")) {
               const char* st = !inService ? "kCTRegistrationStatusNotRegistered"
                                : s->roaming ? "kCTRegistrationStatusRegisteredRoaming"
@@ -784,6 +875,10 @@ int main(void) {
     log_class_layout("CTXPCGetDefaultVoiceResponse");
     log_class_layout("CTXPCServiceSubscriptionContext");
     log_class_layout("CTXPCServiceSubscriptionInfo");
+    log_mg_capabilities();
+    log_matching_ct_classes();
+    log_request_methods("CTXPCSimStatusRequest");
+    log_request_methods("CTXPCShortLabelRequest");
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
       reader_loop();
