@@ -583,6 +583,16 @@ int guest_env(const char* gpath, const char** out) {
     if (path::resolve("/usr/libexec/idroid-sensors.dylib", true, host) == 0 && access(host, R_OK) == 0)
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-sensors.dylib";
   }
+  // Read-only cellular status-bar adapter for SpringBoard only.
+  // Preferences.app is intentionally excluded until Settings -> Cellular is ready.
+  if (identity::phone() &&
+      std::string_view(gpath).ends_with("/CoreServices/SpringBoard.app/SpringBoard")) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+    char host[path::kMax];
+    if (path::resolve("/usr/libexec/idroid-cellular-compat.dylib", true, host) == 0 && access(host, R_OK) == 0)
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-cellular-compat.dylib";
+  }
   return n;
 }
 
