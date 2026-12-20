@@ -909,31 +909,28 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
   if (completion) completion(nil, nil);
 }
 
-- (void)setAssertionForConnectionType:(NSUInteger)type
-                               enable:(BOOL)enable
+- (void)setAssertionForConnectionType:(id)type
+                               enable:(id)enable
                            completion:(void (^)(NSError* error))completion {
   (void)type;
   (void)enable;
   if (completion) completion(nil);
 }
 
-- (void)setPacketContextActiveByServiceType:(NSUInteger)svc
-                             connectionType:(NSUInteger)type
-                                     active:(BOOL)active
-                                 completion:(void (^)(id status, NSError* error))completion {
-  (void)svc;
-  (void)type;
-  (void)active;
-  if (completion) completion(nil, unsupported_error(_cmd));
-}
-
 - (void)getDualSimCapability:(void (^)(NSInteger cap, NSError* error))completion {
+  cell_log("enter getDualSimCapability");
   struct Value v;
   NSInteger cap = 0;
   if (snapshot_state(&v)) {
     cap = (v.report.active_sim_count >= 2) ? 2 : (v.report.active_sim_count == 1 ? 1 : 0);
   }
   if (completion) completion(cap, nil);
+}
+
+- (void)context:(id)ctx getCapability:(id)cap completion:(void (^)(BOOL capable, id info, NSError* error))completion {
+  (void)ctx;
+  cell_log("getCapability: %s", cap ? [[cap description] UTF8String] : "nil");
+  if (completion) completion(NO, nil, nil);
 }
 
 - (void)isHighDataModeSupported:(id)ctx completion:(void (^)(BOOL supported, NSError* error))completion {
