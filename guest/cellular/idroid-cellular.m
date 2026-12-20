@@ -312,6 +312,58 @@ static id make_data_status(const struct Report* r, const struct SimSlot* s) {
   return obj;
 }
 
+static void log_class_layout(const char* name) {
+  Class cls = NSClassFromString([NSString stringWithUTF8String:name]);
+  if (!cls) {
+    cell_log("cls %s: missing", name);
+    return;
+  }
+  NSMutableString* info = [NSMutableString stringWithFormat:@"cls %s:", name];
+  unsigned int pcount = 0;
+  objc_property_t* props = class_copyPropertyList(cls, &pcount);
+  for (unsigned int i = 0; i < pcount && i < 8; i++) {
+    [info appendFormat:@" %s", property_getName(props[i])];
+  }
+  free(props);
+  unsigned int mcount = 0;
+  Method* methods = class_copyMethodList(cls, &mcount);
+  for (unsigned int i = 0; i < mcount; i++) {
+    NSString* sel = NSStringFromSelector(method_getName(methods[i]));
+    if ([sel hasPrefix:@"initWith"]) {
+      [info appendFormat:@" [%s]", sel.UTF8String];
+    }
+  }
+  free(methods);
+  cell_log("%s", info.UTF8String);
+}
+
+static id wrap_response(NSString* reqClsName, id value, NSString* key) {
+  if (!value) return nil;
+  if ([reqClsName hasSuffix:@"Request"]) {
+    NSString* respName = [[reqClsName substringToIndex:reqClsName.length - 7]
+        stringByAppendingString:@"Response"];
+    Class respCls = NSClassFromString(respName);
+    if (respCls) {
+      id resp = [[respCls alloc] init];
+      if (resp && key) safe_kvc(resp, value, key);
+      if (resp) return resp;
+    }
+  }
+  return value;
+}
+
+static NSInteger slot_from_request(id req, const struct Report* r) {
+  if (req) {
+    @try {
+      id ctx = [req valueForKey:@"context"];
+      if (ctx) return slot_index_from_context(ctx);
+    } @catch (NSException* e) {
+      (void)e;
+    }
+  }
+  return (r->default_data_slot == 1) ? 1 : 0;
+}
+
 @interface IdroidCellularService : NSObject <NSXPCListenerDelegate>
 @end
 
@@ -484,27 +536,79 @@ static id make_data_status(const struct Report* r, const struct SimSlot* s) {
 
 - (void)sendRequest:(id)req completionHandler:(void (^)(id response, NSError* error))completion {
   NSString* clsName = req ? NSStringFromClass([req class]) : @"nil";
-  cell_log("sendRequest: %s", clsName.UTF8String);
   struct Value v;
   BOOL have = snapshot_state(&v);
-  if ([clsName containsString:@"SignalStrength"]) {
-    if (have) {
-      if (completion) completion(make_signal_strength(&v.report.slots[0]), nil);
-      return;
-    }
-  } else if ([clsName containsString:@"SubscriptionInfo"]) {
-    if (have) {
-      if (completion) completion(make_subscription_info(&v.report), nil);
-      return;
-    }
-  } else if ([clsName containsString:@"DataStatus"]) {
-    if (have) {
-      int ds = (v.report.default_data_slot >= 0 && v.report.default_data_slot < 2) ? v.report.default_data_slot : 0;
-      if (completion) completion(make_data_status(&v.report, &v.report.slots[ds]), nil);
-      return;
-    }
+  NSInteger idx = have ? slot_from_request(req, &v.report) : 0;
+  if (idx < 0 || idx > 1) idx = 0;
+  cell_log("sendRequest: %s (slot=%ld)", clsName.UTF8String, (long)idx);
+
+  if (!have) {
+    if (completion) completion(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT userInfo:nil]);
+    return;
+  }
+  const struct SimSlot* s = &v.report.slots[idx];
+  BOOL airplane = (v.report.flags & kFlagAirplaneMode) != 0;
+  BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
+
+  if ([clsName isEqualToString:@"CTXPCGetSignalStrengthInfoRequest"]) {
+    id inner = make_signal_strength(s);
+    if (completion) completion(wrap_response(clsName, inner, @"signalInfo"), nil);
+    return;
+  }
+  if ([clsName isEqualToString:@"CTXPCGetOperatorNameRequest"]) {
+    NSString* carrier = carrier_of(s);
+    if (completion) completion(wrap_response(clsName, carrier, @"operatorName"), nil);
+    return;
+  }
+  if ([clsName isEqualToString:@"CTXPCGetRegistrationStatusRequest"]) {
+    NSString* st = !inService ? @"kCTRegistrationStatusNotRegistered"
+                   : s->roaming ? @"kCTRegistrationStatusRegisteredRoaming"
+                   : @"kCTRegistrationStatusRegisteredHome";
+    if (completion) completion(wrap_response(clsName, st, @"status"), nil);
+    return;
+  }
+  if ([clsName isEqualToString:@"CTXPCSimStatusRequest"]) {
+    NSString* st = sim_status_of(s);
+    if (completion) completion(wrap_response(clsName, st, @"status"), nil);
+    return;
+  }
+  if ([clsName isEqualToString:@"CTXPCGetRadioAccessTechnologyRequest"]) {
+    NSString* rat = rat_of(s->network_tech);
+    if (completion) completion(wrap_response(clsName, rat, @"rat"), nil);
+    return;
+  }
+  if ([clsName isEqualToString:@"CTXPCShortLabelRequest"]) {
+    NSString* c = carrier_of(s);
+    NSString* shortLabel = c.length ? [c substringToIndex:1] : @"";
+    if (completion) completion(wrap_response(clsName, shortLabel, @"shortLabel"), nil);
+    return;
+  }
+  if ([clsName isEqualToString:@"CTXPCGetDefaultVoiceRequest"]) {
+    int vs = (v.report.default_voice_slot == 1) ? 1 : 0;
+    id ctx = make_context(vs, &v.report.slots[vs], &v.report);
+    if (completion) completion(wrap_response(clsName, ctx, @"context"), nil);
+    return;
+  }
+  if ([clsName containsString:@"SubscriptionInfo"]) {
+    if (completion) completion(make_subscription_info(&v.report), nil);
+    return;
+  }
+  if ([clsName containsString:@"DataStatus"]) {
+    int ds = (v.report.default_data_slot == 1) ? 1 : 0;
+    if (completion) completion(make_data_status(&v.report, &v.report.slots[ds]), nil);
+    return;
   }
   if (completion) completion(nil, unsupported_error(_cmd));
+}
+
+- (void)isUnconditionalCallForwardingActive:(id)ctx completion:(void (^)(BOOL active, NSError* error))completion {
+  (void)ctx;
+  if (completion) completion(NO, nil);
+}
+
+- (void)smartDataMode:(id)ctx completion:(void (^)(BOOL active, NSError* error))completion {
+  (void)ctx;
+  if (completion) completion(NO, nil);
 }
 
 - (void)getStewieSupport:(void (^)(id support, NSError* error))completion {
@@ -690,6 +794,16 @@ int main(void) {
 
     IdroidCellularService* service = [[IdroidCellularService alloc] init];
     [service logRuntimeInterfaces];
+    log_class_layout("CTSignalStrengthInfo");
+    log_class_layout("CTXPCGetSignalStrengthInfoResponse");
+    log_class_layout("CTXPCGetOperatorNameResponse");
+    log_class_layout("CTXPCGetRegistrationStatusResponse");
+    log_class_layout("CTXPCSimStatusResponse");
+    log_class_layout("CTXPCGetRadioAccessTechnologyResponse");
+    log_class_layout("CTXPCShortLabelResponse");
+    log_class_layout("CTXPCGetDefaultVoiceResponse");
+    log_class_layout("CTXPCServiceSubscriptionContext");
+    log_class_layout("CTXPCServiceSubscriptionInfo");
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
       reader_loop();
