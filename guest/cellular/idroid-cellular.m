@@ -422,18 +422,70 @@ static void log_request_methods(const char* name) {
   cell_log("%s", info.UTF8String);
 }
 
+static Protocol* find_delegate_protocol(void) {
+  static const char* const kCandidates[] = {
+      "CoreTelephonyClientDelegateProxyInterface",
+      "CTXPCServiceClientInterface",
+      "CoreTelephonyClientDelegate",
+  };
+  for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); i++) {
+    Protocol* p = NSProtocolFromString([NSString stringWithUTF8String:kCandidates[i]]);
+    if (p) {
+      cell_log("delegate_proto: %s", kCandidates[i]);
+      return p;
+    }
+  }
+  unsigned int count = 0;
+  Protocol* __unsafe_unretained* list = objc_copyProtocolList(&count);
+  Protocol* found = nil;
+  for (unsigned int i = 0; i < count; i++) {
+    const char* name = protocol_getName(list[i]);
+    if (name && strstr(name, "CoreTelephony") && strstr(name, "Delegate")) {
+      unsigned int mcount = 0;
+      struct objc_method_description* reqs =
+          protocol_copyMethodDescriptionList(list[i], YES, YES, &mcount);
+      free(reqs);
+      unsigned int ocount = 0;
+      struct objc_method_description* opts =
+          protocol_copyMethodDescriptionList(list[i], NO, YES, &ocount);
+      free(opts);
+      cell_log("delegate_proto candidate: %s (req=%u opt=%u)", name, mcount, ocount);
+      if (!found && (mcount + ocount) > 5) found = list[i];
+    }
+  }
+  free(list);
+  return found;
+}
+
+static id make_display_status(const struct SimSlot* s, const struct Report* r) {
+  Class cls = NSClassFromString(@"CTRegistrationDisplayStatus");
+  if (!cls) return nil;
+  id obj = [[cls alloc] init];
+  BOOL airplane = (r->flags & kFlagAirplaneMode) != 0;
+  BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
+  NSString* status = !inService ? @"kCTRegistrationDisplayStatusUnknown"
+                     : s->roaming ? @"kCTRegistrationDisplayStatusRoaming"
+                     : @"kCTRegistrationDisplayStatusHome";
+  safe_kvc(obj, status, @"registrationDisplayStatus");
+  safe_kvc(obj, @(s->present && s->sim_state == kSimReady), @"isRegistrationForcedHome");
+  safe_kvc(obj, @(inService && s->service_state == kServiceInService), @"isInHomeCountry");
+  return obj;
+}
+
 @interface IdroidCellularService : NSObject <NSXPCListenerDelegate>
 @end
 
 @implementation IdroidCellularService {
   NSMutableArray<NSXPCConnection*>* _clients;
   dispatch_queue_t _queue;
+  Protocol* _delegateProto;
 }
 
 - (instancetype)init {
   if ((self = [super init])) {
     _clients = [NSMutableArray array];
     _queue = dispatch_queue_create("dev.idroid.cellular.xpc", DISPATCH_QUEUE_SERIAL);
+    _delegateProto = find_delegate_protocol();
   }
   return self;
 }
@@ -470,6 +522,9 @@ static void log_request_methods(const char* name) {
     conn.exportedInterface = [NSXPCInterface interfaceWithProtocol:ifaceProto];
   } else {
     NSLog(@"idroid-cellular: warning: CTXPCServiceInterface protocol not found");
+  }
+  if (_delegateProto) {
+    conn.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:_delegateProto];
   }
   conn.exportedObject = self;
 
@@ -587,18 +642,77 @@ static void log_request_methods(const char* name) {
   if (completion) completion(rat_of(v.report.slots[idx].network_tech), nil);
 }
 
+- (void)pushStateToConnection:(NSXPCConnection*)conn selectors:(NSSet<NSString*>*)sels {
+  if (!conn || !_delegateProto) return;
+  struct Value v;
+  if (!snapshot_state(&v)) return;
+  id proxy = [conn remoteObjectProxyWithErrorHandler:^(NSError* err) {
+    cell_log("push error pid=%d: %s", conn.processIdentifier,
+             err ? err.localizedDescription.UTF8String : "?");
+  }];
+  if (!proxy) return;
+
+  if ([sels containsObject:@"activeSubscriptionsDidChange"]) {
+    SEL s = NSSelectorFromString(@"activeSubscriptionsDidChange");
+    if ([proxy respondsToSelector:s]) ((void (*)(id, SEL))objc_msgSend)(proxy, s);
+  }
+  if ([sels containsObject:@"subscriptionInfoDidChange"]) {
+    SEL s = NSSelectorFromString(@"subscriptionInfoDidChange");
+    if ([proxy respondsToSelector:s]) ((void (*)(id, SEL))objc_msgSend)(proxy, s);
+  }
+  for (int i = 0; i < 2; i++) {
+    const struct SimSlot* slot = &v.report.slots[i];
+    if (!slot->present) continue;
+    id ctx = make_context(i, slot, &v.report);
+    if (!ctx) continue;
+    if ([sels containsObject:@"simStatusDidChange:status:"]) {
+      SEL s = NSSelectorFromString(@"simStatusDidChange:status:");
+      if ([proxy respondsToSelector:s])
+        ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, sim_status_of(slot));
+    }
+    if ([sels containsObject:@"operatorNameChanged:name:"]) {
+      SEL s = NSSelectorFromString(@"operatorNameChanged:name:");
+      if ([proxy respondsToSelector:s])
+        ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, carrier_of(slot));
+    }
+    if ([sels containsObject:@"signalStrengthChanged:info:"]) {
+      SEL s = NSSelectorFromString(@"signalStrengthChanged:info:");
+      id info = make_signal_strength(slot);
+      if (info && [proxy respondsToSelector:s])
+        ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, info);
+    }
+    if ([sels containsObject:@"displayStatusChanged:status:"]) {
+      SEL s = NSSelectorFromString(@"displayStatusChanged:status:");
+      id ds = make_display_status(slot, &v.report);
+      if (ds && [proxy respondsToSelector:s])
+        ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, ds);
+    }
+  }
+  cell_log("pushed initial state to pid=%d (%lu sels)", conn.processIdentifier,
+           (unsigned long)sels.count);
+}
+
 - (void)registerForNotifications:(id)req completion:(void (^)(NSError* error))completion {
+  NSMutableSet<NSString*>* selSet = [NSMutableSet set];
   if ([req isKindOfClass:[NSArray class]]) {
     NSMutableString* names = [NSMutableString string];
     for (id item in (NSArray*)req) {
+      NSString* str = [item description] ?: @"?";
+      [selSet addObject:str];
       if (names.length) [names appendString:@","];
-      [names appendString:[item description] ?: @"?"];
+      [names appendString:str];
     }
     cell_log("registerForNotifications: [%s]", names.UTF8String);
   } else {
     cell_log("registerForNotifications: %s", req ? NSStringFromClass([req class]).UTF8String : "nil");
   }
   if (completion) completion(nil);
+  NSXPCConnection* conn = [NSXPCConnection currentConnection];
+  if (conn && selSet.count > 0) {
+    dispatch_async(_queue, ^{
+      [self pushStateToConnection:conn selectors:selSet];
+    });
+  }
 }
 
 - (void)sendRequest:(id)req completionHandler:(void (^)(id response, NSError* error))completion {
@@ -647,6 +761,19 @@ static void log_request_methods(const char* name) {
     int vs = (v.report.default_voice_slot == 1) ? 1 : 0;
     id ctx = make_context(vs, &v.report.slots[vs], &v.report);
     id resp = make_response(@"CTXPCGetDefaultVoiceResponse", @"initWithContext:", ctx);
+    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
+    return;
+  }
+  if ([clsName isEqualToString:@"CTXPCSimStatusRequest"]) {
+    NSString* st = sim_status_of(s);
+    id resp = make_response(@"CTXPCSimCommonResultResponse", @"initWithResult:", st);
+    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
+    return;
+  }
+  if ([clsName isEqualToString:@"CTXPCShortLabelRequest"]) {
+    NSString* c = carrier_of(s);
+    NSString* shortLabel = c.length ? [c substringToIndex:1] : @"";
+    id resp = make_response(@"CTXPCSimCommonResultResponse", @"initWithResult:", shortLabel);
     if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
     return;
   }
@@ -876,6 +1003,8 @@ int main(void) {
     log_class_layout("CTXPCGetDefaultVoiceResponse");
     log_class_layout("CTXPCServiceSubscriptionContext");
     log_class_layout("CTXPCServiceSubscriptionInfo");
+    log_class_layout("CTXPCSimCommonResultResponse");
+    log_class_layout("CTRegistrationDisplayStatus");
     log_matching_ct_classes();
     log_request_methods("CTXPCSimStatusRequest");
     log_request_methods("CTXPCShortLabelRequest");
