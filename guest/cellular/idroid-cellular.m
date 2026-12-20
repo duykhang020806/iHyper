@@ -16,8 +16,8 @@
 //   - Write/control selectors return an explicit unsupported error.
 //   - Unknown selectors are logged (for iOS 27.2.1 protocol compatibility diagnostics)
 //     and never crash or hang the client.
-#import <CoreTelephony/CoreTelephony.h>
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -515,6 +515,8 @@ int main(void) {
             initial.generation, initial.report.active_sim_count);
     }
 
+    dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_NOW);
+
     IdroidCellularService* service = [[IdroidCellularService alloc] init];
     [service logRuntimeInterfaces];
 
@@ -522,7 +524,10 @@ int main(void) {
       reader_loop();
     });
 
-    NSXPCListener* listener = [[NSXPCListener alloc] initWithMachServiceName:kCellularServiceName];
+    // The SDK marks initWithMachServiceName: unavailable on iOS; daemons use it all the same.
+    NSXPCListener* listener = ((NSXPCListener * (*)(id, SEL, NSString*))objc_msgSend)(
+        [NSXPCListener alloc], NSSelectorFromString(@"initWithMachServiceName:"),
+        kCellularServiceName);
     listener.delegate = service;
     [listener resume];
     NSLog(@"idroid-cellular: listening on %@", kCellularServiceName);
