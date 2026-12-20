@@ -98,6 +98,15 @@ static const struct interpose_pair kInterpose[] = {
      (const void*)MobileGestalt_get_cellularDataCapability},
 };
 
+static id g_sb_provider = nil;
+static IMP g_orig_st_init = NULL;
+
+static id my_st_init(id self, SEL _cmd) {
+  id r = ((id (*)(id, SEL))g_orig_st_init)(self, _cmd);
+  if (r && !g_sb_provider) g_sb_provider = r;
+  return r;
+}
+
 static id safe_get(id obj, const char* key) {
   if (!obj || !key) return nil;
   @try {
@@ -108,31 +117,26 @@ static id safe_get(id obj, const char* key) {
 }
 
 static void inspect_springboard_telephony(void) {
-  unlink("/private/var/log/idroid-cellular-sb.log");
   Class cls = objc_lookUpClass("STTelephonyStateProvider");
   if (!cls) {
     sb_log("STTelephonyStateProvider: missing");
     return;
   }
-  sb_log("STTelephonyStateProvider: found");
-  Class meta = object_getClass(cls);
-  unsigned int cm = 0;
-  Method* cmethods = class_copyMethodList(meta, &cm);
-  NSMutableString* cms = [NSMutableString stringWithString:@"class_methods:"];
-  for (unsigned int i = 0; i < cm && i < 12; i++) {
-    [cms appendFormat:@" %s", sel_getName(method_getName(cmethods[i]))];
+  id sp = g_sb_provider;
+  if (!sp) {
+    sb_log("STTelephonyStateProvider instance: not captured yet");
+    return;
   }
-  free(cmethods);
-  sb_log("%s", cms.UTF8String);
-  unsigned int icount = 0;
-  Ivar* ivars = class_copyIvarList(cls, &icount);
-  NSMutableString* iv = [NSMutableString stringWithString:@"ivars:"];
-  for (unsigned int i = 0; i < icount && i < 20; i++) {
-    [iv appendFormat:@" %s", ivar_getName(ivars[i])];
-  }
-  free(ivars);
-  sb_log("%s", iv.UTF8String);
-  sb_log("MG_cellular_data_direct=%d", MobileGestalt_get_cellularDataCapability ? (int)MobileGestalt_get_cellularDataCapability() : -1);
+  sb_log("ST_state radioDead=%s hasCell=%s dualSIM=%s hasRadio=%s suppData=%s suppCell=%s",
+         [[safe_get(sp, "_cachedRadioModuleDead") description] UTF8String] ?: "?",
+         [[safe_get(sp, "_hasCellularTelephony") description] UTF8String] ?: "?",
+         [[safe_get(sp, "_cachedDualSIMEnabled") description] UTF8String] ?: "?",
+         [[safe_get(sp, "_containsCellularRadio") description] UTF8String] ?: "?",
+         [[safe_get(sp, "_cachedSuppressesCellDataIndicator") description] UTF8String] ?: "?",
+         [[safe_get(sp, "_cachedSuppressesCellIndicators") description] UTF8String] ?: "?");
+  sb_log("ST_slots slot1=%s slot2=%s",
+         [[safe_get(sp, "_slot1SubscriptionContext") description] UTF8String] ?: "nil",
+         [[safe_get(sp, "_slot2SubscriptionContext") description] UTF8String] ?: "nil");
 }
 
 __attribute__((constructor)) static void installCellularCompat(void) {
@@ -145,7 +149,13 @@ __attribute__((constructor)) static void installCellularCompat(void) {
     return;
   }
   if (strcmp(name, "SpringBoard") == 0) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+    unlink("/private/var/log/idroid-cellular-sb.log");
+    Class cls = objc_lookUpClass("STTelephonyStateProvider");
+    if (cls) {
+      Method m = class_getInstanceMethod(cls, sel_registerName("init"));
+      if (m) g_orig_st_init = method_setImplementation(m, (IMP)my_st_init);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
                      inspect_springboard_telephony();
                    });

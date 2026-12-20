@@ -896,6 +896,15 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
   if (completion) completion(NO, nil);
 }
 
+- (void)dataUsageForLastPeriods:(NSUInteger)periods completion:(void (^)(id usage, NSError* error))completion {
+  (void)periods;
+  if (completion) completion(nil, unsupported_error(_cmd));
+}
+
+- (void)checkCellularDiagnosticsStatus:(void (^)(id status, NSError* error))completion {
+  if (completion) completion(nil, nil);
+}
+
 - (void)getStewieSupport:(void (^)(id support, NSError* error))completion {
   if (completion) completion(nil, unsupported_error(_cmd));
 }
