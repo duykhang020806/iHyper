@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Minimal read-only cellular status-bar compatibility adapter loaded ONLY into
+// Minimal read-only cellular status-bar adapter loaded ONLY into
 // SpringBoard.app via DYLD_INSERT_LIBRARIES (kernel/proc.cpp), following the
 // same pattern as guest/maps/MapSnapshot.m (idroid-map-snapshot.dylib).
 //
@@ -10,20 +10,29 @@
 //     The incomplete Settings -> Cellular entry remains disabled in this PR.
 //   - Derives STTelephonyStateProvider.isDualSIMEnabled dynamically from the
 //     real _slot1SubscriptionContext and _slot2SubscriptionContext populated by
-//     idroid-cellular from Android's CellularLink state.
-//   - Keeps _cachedDualSIMEnabled synchronized with the live slot count and
-//     invalidates Control Center header/status-bar layout on main thread when
-//     the single/dual-SIM state transitions (0 <-> 1 <-> 2 SIMs), using native
-//     UIKit invalidation (no hardcoded coordinates or pixel offsets).
+//     idroid-cellular from Android's CellularLink state, and keeps
+//     _cachedDualSIMEnabled synchronized.
 //   - Clears _cachedRadioModuleDead / indicator suppression flags so SpringBoard
 //     displays real single/dual-SIM signal bars and carrier names instead of SOS.
+//   - Temporarily suppresses ONLY CCUIStatusBar (the pinned two-line Control
+//     Center header) while dual-SIM is active so Connectivity controls cannot
+//     be overlapped during manual scrolling on iOS 27. The Home Screen status
+//     bar (UIStatusBar_Modern) keeps native stacked Dual-SIM indicators, and
+//     Control Center keeps its native Cellular tile. Single-SIM / 0-SIM CC
+//     headers are completely untouched.
 #import <Foundation/Foundation.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <string.h>
 
 static IMP g_orig_st_init = NULL;
+static IMP g_orig_ccui_set_hidden = NULL;
+static IMP g_orig_ccui_layout = NULL;
 static int g_last_dual_sim_state = -1; // -1 = uninitialized, 0 = single/none, 1 = dual
+
+static BOOL is_dual_sim_active(void) {
+  return __atomic_load_n(&g_last_dual_sim_state, __ATOMIC_ACQUIRE) == 1;
+}
 
 static id safe_get(id obj, const char* key) {
   if (!obj || !key) return nil;
@@ -73,8 +82,22 @@ static BOOL is_subclass_of(Class cls, Class target) {
   return NO;
 }
 
-static void invalidate_cc_layout_recursive(id view, Class pocketCls,
-                                           Class statusCls, Class scrollCls) {
+static void apply_cc_status_bar_hidden(id view, BOOL hidden) {
+  if (!view) return;
+  if (g_orig_ccui_set_hidden) {
+    ((void (*)(id, SEL, BOOL))g_orig_ccui_set_hidden)(
+        view, sel_registerName("setHidden:"), hidden);
+  } else {
+    SEL selSetHidden = sel_registerName("setHidden:");
+    if ([view respondsToSelector:selSetHidden]) {
+      ((void (*)(id, SEL, BOOL))objc_msgSend)(view, selSetHidden, hidden);
+    }
+  }
+}
+
+static void update_cc_layout_recursive(id view, Class pocketCls,
+                                       Class statusCls, Class scrollCls,
+                                       BOOL hideStatusBar) {
   if (!view) return;
   Class cls = object_getClass(view);
   SEL selInvalidate = sel_registerName("invalidateIntrinsicContentSize");
@@ -82,8 +105,8 @@ static void invalidate_cc_layout_recursive(id view, Class pocketCls,
   SEL selSuperview = sel_registerName("superview");
   SEL selSubviews = sel_registerName("subviews");
 
-  if ((pocketCls && is_subclass_of(cls, pocketCls)) ||
-      (statusCls && is_subclass_of(cls, statusCls))) {
+  if (statusCls && is_subclass_of(cls, statusCls)) {
+    apply_cc_status_bar_hidden(view, hideStatusBar);
     if ([view respondsToSelector:selInvalidate])
       ((void (*)(id, SEL))objc_msgSend)(view, selInvalidate);
     if ([view respondsToSelector:selSetNeeds])
@@ -93,6 +116,11 @@ static void invalidate_cc_layout_recursive(id view, Class pocketCls,
       if (parent && [parent respondsToSelector:selSetNeeds])
         ((void (*)(id, SEL))objc_msgSend)(parent, selSetNeeds);
     }
+  } else if (pocketCls && is_subclass_of(cls, pocketCls)) {
+    if ([view respondsToSelector:selInvalidate])
+      ((void (*)(id, SEL))objc_msgSend)(view, selInvalidate);
+    if ([view respondsToSelector:selSetNeeds])
+      ((void (*)(id, SEL))objc_msgSend)(view, selSetNeeds);
   } else if (scrollCls && is_subclass_of(cls, scrollCls)) {
     if ([view respondsToSelector:selSetNeeds])
       ((void (*)(id, SEL))objc_msgSend)(view, selSetNeeds);
@@ -102,12 +130,17 @@ static void invalidate_cc_layout_recursive(id view, Class pocketCls,
   NSArray* subs = ((id (*)(id, SEL))objc_msgSend)(view, selSubviews);
   if (![subs isKindOfClass:[NSArray class]]) return;
   for (id sub in subs) {
-    invalidate_cc_layout_recursive(sub, pocketCls, statusCls, scrollCls);
+    update_cc_layout_recursive(sub, pocketCls, statusCls, scrollCls,
+                               hideStatusBar);
   }
 }
 
-static void schedule_cc_layout_invalidation(void) {
+static BOOL g_cc_hooks_installed = NO;
+static void ensure_cc_status_bar_hooks(void);
+
+static void schedule_cc_layout_update(void) {
   dispatch_async(dispatch_get_main_queue(), ^{
+    ensure_cc_status_bar_hooks();
     Class appCls = objc_lookUpClass("UIApplication");
     if (!appCls) return;
     SEL selShared = sel_registerName("sharedApplication");
@@ -120,6 +153,7 @@ static void schedule_cc_layout_invalidation(void) {
     Class scrollCls = objc_lookUpClass("UIScrollView");
     if (!pocketCls && !statusCls) return;
 
+    BOOL hide = is_dual_sim_active();
     SEL selScenes = sel_registerName("connectedScenes");
     SEL selWindows = sel_registerName("windows");
     if ([app respondsToSelector:selScenes]) {
@@ -128,11 +162,53 @@ static void schedule_cc_layout_invalidation(void) {
         if (![scene respondsToSelector:selWindows]) continue;
         NSArray* wins = ((id (*)(id, SEL))objc_msgSend)(scene, selWindows);
         for (id win in wins) {
-          invalidate_cc_layout_recursive(win, pocketCls, statusCls, scrollCls);
+          update_cc_layout_recursive(win, pocketCls, statusCls, scrollCls, hide);
         }
       }
     }
   });
+}
+
+static void my_ccui_set_hidden(id self, SEL _cmd, BOOL hidden) {
+  if (g_orig_ccui_set_hidden) {
+    BOOL effective = is_dual_sim_active() ? YES : hidden;
+    ((void (*)(id, SEL, BOOL))g_orig_ccui_set_hidden)(self, _cmd, effective);
+  }
+}
+
+static void my_ccui_layout(id self, SEL _cmd) {
+  if (g_orig_ccui_layout) {
+    ((void (*)(id, SEL))g_orig_ccui_layout)(self, _cmd);
+  }
+  if (is_dual_sim_active()) {
+    apply_cc_status_bar_hidden(self, YES);
+  }
+}
+
+static void install_class_override(Class cls, SEL sel, IMP newImp,
+                                   IMP* origOut) {
+  if (!cls || !sel || !newImp || !origOut) return;
+  Method m = class_getInstanceMethod(cls, sel);
+  if (!m) return;
+  IMP prev = method_getImplementation(m);
+  const char* types = method_getTypeEncoding(m);
+  if (class_addMethod(cls, sel, newImp, types)) {
+    // Subclass did not define its own method; original is on superclass.
+    *origOut = prev;
+  } else {
+    *origOut = method_setImplementation(m, newImp);
+  }
+}
+
+static void ensure_cc_status_bar_hooks(void) {
+  if (__atomic_load_n(&g_cc_hooks_installed, __ATOMIC_ACQUIRE)) return;
+  Class ccStatusCls = objc_lookUpClass("CCUIStatusBar");
+  if (!ccStatusCls) return;
+  if (__atomic_exchange_n(&g_cc_hooks_installed, YES, __ATOMIC_ACQ_REL)) return;
+  install_class_override(ccStatusCls, sel_registerName("setHidden:"),
+                         (IMP)my_ccui_set_hidden, &g_orig_ccui_set_hidden);
+  install_class_override(ccStatusCls, sel_registerName("layoutSubviews"),
+                         (IMP)my_ccui_layout, &g_orig_ccui_layout);
 }
 
 static BOOL sync_dual_sim_state(id self) {
@@ -149,7 +225,7 @@ static BOOL sync_dual_sim_state(id self) {
   int state = dual ? 1 : 0;
   int prev = __atomic_exchange_n(&g_last_dual_sim_state, state, __ATOMIC_ACQ_REL);
   if (prev != state) {
-    schedule_cc_layout_invalidation();
+    schedule_cc_layout_update();
   }
   return dual;
 }
@@ -175,10 +251,14 @@ static id my_st_init(id self, SEL _cmd) {
 __attribute__((constructor)) static void installCellularCompat(void) {
   const char* name = getprogname();
   if (!name || strcmp(name, "SpringBoard") != 0) return;
+
   Class cls = objc_lookUpClass("STTelephonyStateProvider");
-  if (!cls) return;
-  Method m = class_getInstanceMethod(cls, sel_registerName("init"));
-  if (m) g_orig_st_init = method_setImplementation(m, (IMP)my_st_init);
-  Method dm = class_getInstanceMethod(cls, sel_registerName("isDualSIMEnabled"));
-  if (dm) method_setImplementation(dm, (IMP)my_isDualSIMEnabled);
+  if (cls) {
+    Method m = class_getInstanceMethod(cls, sel_registerName("init"));
+    if (m) g_orig_st_init = method_setImplementation(m, (IMP)my_st_init);
+    Method dm = class_getInstanceMethod(cls, sel_registerName("isDualSIMEnabled"));
+    if (dm) method_setImplementation(dm, (IMP)my_isDualSIMEnabled);
+  }
+
+  ensure_cc_status_bar_hooks();
 }
