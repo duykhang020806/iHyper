@@ -905,6 +905,37 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
   if (completion) completion(nil, nil);
 }
 
+- (void)checkBasebandConfigUpdateInfo:(void (^)(id info, NSError* error))completion {
+  if (completion) completion(nil, nil);
+}
+
+- (void)setAssertionForConnectionType:(NSUInteger)type
+                               enable:(BOOL)enable
+                           completion:(void (^)(NSError* error))completion {
+  (void)type;
+  (void)enable;
+  if (completion) completion(nil);
+}
+
+- (void)setPacketContextActiveByServiceType:(NSUInteger)svc
+                             connectionType:(NSUInteger)type
+                                     active:(BOOL)active
+                                 completion:(void (^)(id status, NSError* error))completion {
+  (void)svc;
+  (void)type;
+  (void)active;
+  if (completion) completion(nil, unsupported_error(_cmd));
+}
+
+- (void)getDualSimCapability:(void (^)(NSInteger cap, NSError* error))completion {
+  struct Value v;
+  NSInteger cap = 0;
+  if (snapshot_state(&v)) {
+    cap = (v.report.active_sim_count >= 2) ? 2 : (v.report.active_sim_count == 1 ? 1 : 0);
+  }
+  if (completion) completion(cap, nil);
+}
+
 - (void)getStewieSupport:(void (^)(id support, NSError* error))completion {
   if (completion) completion(nil, unsupported_error(_cmd));
 }

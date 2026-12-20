@@ -101,9 +101,28 @@ static const struct interpose_pair kInterpose[] = {
 static id g_sb_provider = nil;
 static IMP g_orig_st_init = NULL;
 
+static void safe_set(id obj, id val, const char* key) {
+  if (!obj || !val || !key) return;
+  @try {
+    [obj setValue:val forKey:[NSString stringWithUTF8String:key]];
+  } @catch (NSException* e) {
+    (void)e;
+  }
+}
+
 static id my_st_init(id self, SEL _cmd) {
   id r = ((id (*)(id, SEL))g_orig_st_init)(self, _cmd);
-  if (r && !g_sb_provider) g_sb_provider = r;
+  if (r) {
+    if (!g_sb_provider) g_sb_provider = r;
+    // Reflect real host cellular radio + Dual-SIM state so SpringBoard does not
+    // fall back to SOS when valid registered subscription contexts are present.
+    safe_set(r, @YES, "_containsCellularRadio");
+    safe_set(r, @YES, "_cachedDualSIMEnabled");
+    safe_set(r, @NO, "_cachedRadioModuleDead");
+    safe_set(r, @0, "_cachedSuppressesCellDataIndicator");
+    safe_set(r, @0, "_cachedSuppressesCellIndicators");
+    safe_set(r, @NO, "_suppressesCellDataIndicator");
+  }
   return r;
 }
 
