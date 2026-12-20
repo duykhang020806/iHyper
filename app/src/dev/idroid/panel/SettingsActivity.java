@@ -1651,9 +1651,17 @@ public final class SettingsActivity extends Activity {
                     R.string.settings_privilege_help, v -> choosePrivilegeMode());
         }
         g = group(null);
-        if (current.ios())
+        if (current.ios()) {
             locationDetail = row(g, getString(R.string.location_access), getString(locationSummary()),
                     v -> appPermissions());
+            row(g, "Cellular (Read-Only)", CellularLink.summary(this),
+                    v -> Dialogs.builder(this)
+                            .setTitle("Cellular / Dual-SIM (Read-Only)")
+                            .setMessage(CellularLink.detailText(this))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .setNeutralButton("Permissions", (d, w) -> appPermissions())
+                            .show());
+        }
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());
         }

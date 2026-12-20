@@ -305,11 +305,9 @@ static id make_active_contexts(const struct Report* r) {
   safe_kvc(obj, subs, @"subscriptions");
   if (dataCtx) {
     safe_kvc(obj, dataCtx, @"dataPreferred");
-    safe_kvc(obj, [dataCtx valueForKey:@"uuid"], @"dataPreferredUUID");
   }
   if (voiceCtx) {
     safe_kvc(obj, voiceCtx, @"voicePreferred");
-    safe_kvc(obj, [voiceCtx valueForKey:@"uuid"], @"voicePreferredUUID");
   }
   return obj;
 }
@@ -1114,6 +1112,7 @@ int main(void) {
     log_class_layout("CTXPCSimCommonResultResponse");
     log_class_layout("CTRegistrationDisplayStatus");
     log_class_layout("CTDataStatus");
+    log_class_layout("CTXPCContexts");
     log_matching_ct_classes();
     log_request_methods("CTXPCSimStatusRequest");
     log_request_methods("CTXPCShortLabelRequest");

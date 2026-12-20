@@ -586,4 +586,95 @@ final class CellularLink {
         }
         BatteryLink.post(app, buf.array());
     }
+
+    /** Short one-line summary for iDroid Settings (read-only host state). */
+    static String summary(Context c) {
+        if (!hasReadPhoneState(c)) return "Permission required (READ_PHONE_STATE)";
+        CellularLink l = instance;
+        if (l == null) return "Not started";
+        synchronized (l.lock) {
+            if (l.airplaneMode) return "Airplane mode on";
+            if (l.activeSimCount <= 0) return "No active SIM";
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < MAX_SIMS; i++) {
+                SlotState s = l.slots[i];
+                if (!s.present) continue;
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append(s.carrier.isEmpty() ? ("SIM " + (i + 1)) : s.carrier);
+                sb.append(" ").append(techLabel(s.networkTech));
+            }
+            return sb.length() > 0 ? sb.toString() : (l.activeSimCount + " SIM(s)");
+        }
+    }
+
+    /** Detailed read-only Dual-SIM status text (never includes IMSI/ICCID/IMEI/phone number). */
+    static String detailText(Context c) {
+        boolean perm = hasReadPhoneState(c);
+        CellularLink l = instance;
+        StringBuilder sb = new StringBuilder();
+        sb.append("Read-only host cellular status (no calling, SMS, or mobile-data controls).\n\n");
+        sb.append("READ_PHONE_STATE: ").append(perm ? "Granted" : "Denied").append('\n');
+        if (l == null) {
+            sb.append("Bridge: Not started\n");
+            return sb.toString();
+        }
+        synchronized (l.lock) {
+            sb.append("Active SIMs: ").append(l.activeSimCount).append('\n');
+            sb.append("Airplane mode: ").append(l.airplaneMode ? "On" : "Off").append('\n');
+            sb.append("Mobile data setting: ").append(l.mobileDataEnabled ? "On" : "Off").append('\n');
+            sb.append("Active transport: ").append(
+                    l.cellularActive ? "Cellular" : (l.wifiActive ? "Wi-Fi" : "None")).append('\n');
+            for (int i = 0; i < MAX_SIMS; i++) {
+                SlotState s = l.slots[i];
+                sb.append('\n').append("SIM ").append(i + 1);
+                if (!s.present) {
+                    sb.append(": Absent\n");
+                    continue;
+                }
+                sb.append(": ").append(s.carrier.isEmpty() ? "Unknown carrier" : s.carrier);
+                if (s.isDataSim || l.defaultDataSlot == i) sb.append(" (Data)");
+                sb.append('\n');
+                sb.append("  State: ").append(simStateLabel(s.simState))
+                  .append(" / ").append(serviceStateLabel(s.serviceState)).append('\n');
+                sb.append("  Signal: ").append(s.signalLevel).append("/4 bars");
+                if (s.dbm != 0) sb.append(" (").append(s.dbm).append(" dBm)");
+                sb.append('\n');
+                sb.append("  Network: ").append(techLabel(s.networkTech));
+                if (s.roaming) sb.append(" (Roaming)");
+                sb.append('\n');
+            }
+        }
+        sb.append("\nNote: Native iOS Settings -> Cellular is currently hidden by MobileGestalt ");
+        sb.append("(cellular-data = 0); Control Center cellular indicator mirrors host state.");
+        return sb.toString();
+    }
+
+    private static String techLabel(byte tech) {
+        switch (tech) {
+            case TECH_5G: return "5G";
+            case TECH_4G: return "LTE";
+            case TECH_3G: return "3G";
+            case TECH_2G: return "2G";
+            default: return "No data";
+        }
+    }
+
+    private static String simStateLabel(byte st) {
+        switch (st) {
+            case SIM_READY: return "Ready";
+            case SIM_LOCKED: return "Locked";
+            case SIM_ABSENT: return "Absent";
+            case SIM_ERROR: return "Error";
+            default: return "Unknown";
+        }
+    }
+
+    private static String serviceStateLabel(byte st) {
+        switch (st) {
+            case SERVICE_IN_SERVICE: return "In service";
+            case SERVICE_EMERGENCY_ONLY: return "Emergency only";
+            case SERVICE_POWER_OFF: return "Radio off";
+            default: return "Out of service";
+        }
+    }
 }
