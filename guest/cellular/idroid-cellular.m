@@ -23,7 +23,6 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -437,15 +436,6 @@ static Protocol* find_delegate_protocol(void) {
     });
   };
   dispatch_async(_queue, ^{
-    static uint64_t s_accepts = 0;
-    s_accepts++;
-    if (s_accepts <= 10 || (s_accepts % 100) == 0) {
-      FILE* f = fopen("/var/tmp/idroid-cellular-diag.log", "a");
-      if (f) {
-        fprintf(f, "ACCEPT count=%llu pid=%d\n", (unsigned long long)s_accepts, conn.processIdentifier);
-        fclose(f);
-      }
-    }
     [self->_clients addObject:conn];
   });
   [conn resume];
@@ -776,6 +766,14 @@ static Protocol* find_delegate_protocol(void) {
   if (completion) completion(cap, nil);
 }
 
+- (void)setAssertionForConnectionType:(int)type
+                               enable:(BOOL)enable
+                           completion:(void (^)(NSError* error))completion {
+  (void)type;
+  (void)enable;
+  if (completion) completion(unsupported_error(_cmd));
+}
+
 - (void)setPacketContextActiveByServiceType:(id)svc
                              connectionType:(id)type
                                      active:(id)active
@@ -821,78 +819,9 @@ static NSMethodSignature* protocol_signature_for_selector(SEL sel) {
   return [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
 }
 
-// Read-only signature inspection strictly for diagnostic logging (never used to
-// guess argument types or invoke unknown blocks).
-struct diag_block_desc1 {
-  unsigned long int reserved;
-  unsigned long int size;
-};
-struct diag_block_desc2 {
-  void (*copy_helper)(void*, void*);
-  void (*dispose_helper)(void*);
-};
-struct diag_block_layout {
-  void* isa;
-  volatile int32_t flags;
-  int32_t reserved;
-  void (*invoke)(void*, ...);
-  struct diag_block_desc1* descriptor;
-};
-static const char* diag_block_sig(id block) {
-  if (!block) return "null";
-  struct diag_block_layout* b = (__bridge struct diag_block_layout*)block;
-  if (!(b->flags & (1 << 30))) return "no-sig";
-  uintptr_t ptr = (uintptr_t)b->descriptor + sizeof(struct diag_block_desc1);
-  if (b->flags & (1 << 25)) ptr += sizeof(struct diag_block_desc2);
-  const char* s = *(const char**)ptr;
-  return s ? s : "empty";
-}
-
 - (void)forwardInvocation:(NSInvocation*)inv {
   (void)unsupported_error(inv.selector);
   NSMethodSignature* protoSig = protocol_signature_for_selector(inv.selector);
-  NSXPCConnection* conn = [NSXPCConnection currentConnection];
-  {
-    static pthread_mutex_t s_diag_mu = PTHREAD_MUTEX_INITIALIZER;
-    static NSMutableDictionary<NSString*, NSNumber*>* s_hits;
-    NSString* selName = NSStringFromSelector(inv.selector);
-    pthread_mutex_lock(&s_diag_mu);
-    if (!s_hits) s_hits = [NSMutableDictionary dictionary];
-    NSUInteger n = [s_hits[selName] unsignedIntegerValue] + 1;
-    s_hits[selName] = @(n);
-    if (n <= 3) {
-      BOOL hasBlock = NO;
-      const char* lastType = "";
-      const char* bsig = "n/a";
-      NSMutableString* allTypes = [NSMutableString string];
-      if (protoSig) {
-        [allTypes appendFormat:@"ret=%s", protoSig.methodReturnType ?: "?"];
-        for (NSUInteger i = 0; i < protoSig.numberOfArguments; i++) {
-          [allTypes appendFormat:@" [%lu]=%s", (unsigned long)i, [protoSig getArgumentTypeAtIndex:i] ?: "?"];
-        }
-        if (protoSig.numberOfArguments >= 3) {
-          const char* lt = [protoSig getArgumentTypeAtIndex:protoSig.numberOfArguments - 1];
-          if (lt) {
-            lastType = lt;
-            hasBlock = (lt[0] == '@' && lt[1] == '?');
-            if (hasBlock) {
-              __unsafe_unretained id blk = nil;
-              [inv getArgument:&blk atIndex:(NSInteger)(protoSig.numberOfArguments - 1)];
-              bsig = diag_block_sig(blk);
-            }
-          }
-        }
-      }
-      FILE* f = fopen("/var/tmp/idroid-cellular-diag.log", "a");
-      if (f) {
-        fprintf(f, "MISS sel=%s hits=%lu pid=%d proto=%d hasBlock=%d last=%s bsig=%s types=(%s)\n",
-                selName.UTF8String, (unsigned long)n, conn ? conn.processIdentifier : -1,
-                protoSig ? 1 : 0, hasBlock ? 1 : 0, lastType, bsig, allTypes.UTF8String);
-        fclose(f);
-      }
-    }
-    pthread_mutex_unlock(&s_diag_mu);
-  }
   if (protoSig && protoSig.numberOfArguments >= 3) {
     NSUInteger lastIdx = protoSig.numberOfArguments - 1;
     const char* lastType = [protoSig getArgumentTypeAtIndex:lastIdx];
@@ -905,6 +834,7 @@ static const char* diag_block_sig(id block) {
   // (e.g. NSString*). Invalidate the connection so callers without an explicit
   // typed rejection handler fail immediately instead of receiving a wrong type
   // or blocking forever.
+  NSXPCConnection* conn = [NSXPCConnection currentConnection];
   if (conn) [conn invalidate];
 }
 
