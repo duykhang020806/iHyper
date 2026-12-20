@@ -82,6 +82,40 @@ static BOOL is_subclass_of(Class cls, Class target) {
   return NO;
 }
 
+static BOOL is_inside_cc_header(id view) {
+  if (!view) return NO;
+  Class pocketCls = objc_lookUpClass("CCUIHeaderPocketView");
+  if (!pocketCls) return NO;
+
+  BOOL hasPocket = NO;
+  SEL selSuperview = sel_registerName("superview");
+  id cur = view;
+  for (int i = 0; cur && i < 16; ++i) {
+    if (is_subclass_of(object_getClass(cur), pocketCls)) {
+      hasPocket = YES;
+      break;
+    }
+    if (![cur respondsToSelector:selSuperview]) break;
+    cur = ((id (*)(id, SEL))objc_msgSend)(cur, selSuperview);
+  }
+  if (!hasPocket) return NO;
+
+  // Never hide the Home Screen / Lock Screen / app status bar: only act when
+  // the view is hosted inside Control Center's own window.
+  SEL selWindow = sel_registerName("window");
+  if (![view respondsToSelector:selWindow]) return NO;
+  id win = ((id (*)(id, SEL))objc_msgSend)(view, selWindow);
+  if (!win) return NO;
+  const char* winName = class_getName(object_getClass(win));
+  if (!winName) return NO;
+  return (strstr(winName, "ControlCenter") != NULL ||
+          strstr(winName, "CCUI") != NULL);
+}
+
+static BOOL should_hide_cc_status_bar(id view) {
+  return is_dual_sim_active() && is_inside_cc_header(view);
+}
+
 static void apply_cc_status_bar_hidden(id view, BOOL hidden) {
   if (!view) return;
   if (g_orig_ccui_set_hidden) {
@@ -96,8 +130,7 @@ static void apply_cc_status_bar_hidden(id view, BOOL hidden) {
 }
 
 static void update_cc_layout_recursive(id view, Class pocketCls,
-                                       Class statusCls, Class scrollCls,
-                                       BOOL hideStatusBar) {
+                                       Class statusCls, Class scrollCls) {
   if (!view) return;
   Class cls = object_getClass(view);
   SEL selInvalidate = sel_registerName("invalidateIntrinsicContentSize");
@@ -106,7 +139,8 @@ static void update_cc_layout_recursive(id view, Class pocketCls,
   SEL selSubviews = sel_registerName("subviews");
 
   if (statusCls && is_subclass_of(cls, statusCls)) {
-    apply_cc_status_bar_hidden(view, hideStatusBar);
+    BOOL hide = should_hide_cc_status_bar(view);
+    apply_cc_status_bar_hidden(view, hide);
     if ([view respondsToSelector:selInvalidate])
       ((void (*)(id, SEL))objc_msgSend)(view, selInvalidate);
     if ([view respondsToSelector:selSetNeeds])
@@ -130,8 +164,7 @@ static void update_cc_layout_recursive(id view, Class pocketCls,
   NSArray* subs = ((id (*)(id, SEL))objc_msgSend)(view, selSubviews);
   if (![subs isKindOfClass:[NSArray class]]) return;
   for (id sub in subs) {
-    update_cc_layout_recursive(sub, pocketCls, statusCls, scrollCls,
-                               hideStatusBar);
+    update_cc_layout_recursive(sub, pocketCls, statusCls, scrollCls);
   }
 }
 
@@ -153,7 +186,6 @@ static void schedule_cc_layout_update(void) {
     Class scrollCls = objc_lookUpClass("UIScrollView");
     if (!pocketCls && !statusCls) return;
 
-    BOOL hide = is_dual_sim_active();
     SEL selScenes = sel_registerName("connectedScenes");
     SEL selWindows = sel_registerName("windows");
     if ([app respondsToSelector:selScenes]) {
@@ -162,7 +194,7 @@ static void schedule_cc_layout_update(void) {
         if (![scene respondsToSelector:selWindows]) continue;
         NSArray* wins = ((id (*)(id, SEL))objc_msgSend)(scene, selWindows);
         for (id win in wins) {
-          update_cc_layout_recursive(win, pocketCls, statusCls, scrollCls, hide);
+          update_cc_layout_recursive(win, pocketCls, statusCls, scrollCls);
         }
       }
     }
@@ -171,7 +203,7 @@ static void schedule_cc_layout_update(void) {
 
 static void my_ccui_set_hidden(id self, SEL _cmd, BOOL hidden) {
   if (g_orig_ccui_set_hidden) {
-    BOOL effective = is_dual_sim_active() ? YES : hidden;
+    BOOL effective = should_hide_cc_status_bar(self) ? YES : hidden;
     ((void (*)(id, SEL, BOOL))g_orig_ccui_set_hidden)(self, _cmd, effective);
   }
 }
@@ -180,9 +212,7 @@ static void my_ccui_layout(id self, SEL _cmd) {
   if (g_orig_ccui_layout) {
     ((void (*)(id, SEL))g_orig_ccui_layout)(self, _cmd);
   }
-  if (is_dual_sim_active()) {
-    apply_cc_status_bar_hidden(self, YES);
-  }
+  apply_cc_status_bar_hidden(self, should_hide_cc_status_bar(self));
 }
 
 static void install_class_override(Class cls, SEL sel, IMP newImp,
