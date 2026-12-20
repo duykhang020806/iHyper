@@ -171,6 +171,11 @@ __attribute__((constructor)) static void installCellularCompat(void) {
     unlink("/private/var/log/idroid-cellular-pref.log");
     pref_log("loaded in Preferences: direct_cap=%d",
              MobileGestalt_get_cellularDataCapability ? (int)MobileGestalt_get_cellularDataCapability() : -1);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                     Class c = objc_lookUpClass("PSUICellularController");
+                     pref_log("PSUICellularController=%s", c ? "loaded" : "missing");
+                   });
     return;
   }
   if (strcmp(name, "SpringBoard") == 0) {

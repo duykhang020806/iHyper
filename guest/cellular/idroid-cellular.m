@@ -933,6 +933,22 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
   if (completion) completion(NO, nil, nil);
 }
 
+- (void)context:(id)ctx canSetCapability:(id)cap completion:(void (^)(BOOL allowed, NSError* error))completion {
+  (void)ctx;
+  (void)cap;
+  if (completion) completion(NO, nil);
+}
+
+- (void)setPacketContextActiveByServiceType:(id)svc
+                             connectionType:(id)type
+                                     active:(id)active
+                                 completion:(void (^)(id status, NSError* error))completion {
+  (void)svc;
+  (void)type;
+  (void)active;
+  if (completion) completion(nil, unsupported_error(_cmd));
+}
+
 - (void)isHighDataModeSupported:(id)ctx completion:(void (^)(BOOL supported, NSError* error))completion {
   (void)ctx;
   if (completion) completion(NO, nil);
