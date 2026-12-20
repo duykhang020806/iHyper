@@ -101,6 +101,7 @@ final class CellularLink {
     private final Map<Integer, Object> callbacks = new HashMap<>();
     private final Executor executor;
     private boolean started;
+    private int sessionGen;
     private boolean airplaneMode;
     private boolean mobileDataEnabled;
     private boolean cellularActive;
@@ -134,8 +135,9 @@ final class CellularLink {
         if (instance != null) instance.shutdown();
     }
 
-    /** Asks once for optional READ_PHONE_STATE; denial is remembered cleanly. */
+    /** Asks once for optional READ_PHONE_STATE on telephony-capable devices; denial is remembered cleanly. */
     static void ask(android.app.Activity a) {
+        if (!a.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) return;
         if (hasReadPhoneState(a)) return;
         android.content.SharedPreferences prefs = a.getSharedPreferences("panel", Context.MODE_PRIVATE);
         if (prefs.getBoolean(ASKED, false)) return;
@@ -170,6 +172,7 @@ final class CellularLink {
         synchronized (lock) {
             if (!started) return;
             started = false;
+            sessionGen++;
             r = receiver;
             receiver = null;
             nc = netCallback;
@@ -204,6 +207,7 @@ final class CellularLink {
         synchronized (lock) {
             if (started) return;
             started = true;
+            sessionGen++;
         }
         registerAirplaneReceiver();
         registerNetworkCallback();
@@ -411,9 +415,24 @@ final class CellularLink {
                 activeSimCount++;
 
                 TelephonyManager subTm = tm.createForSubscriptionId(s.subId);
-                registerTelephonyCallbackLocked(subTm, slotIdx, s.subId);
+                s.networkTech = readLegacyNetworkTech(subTm);
+                registerTelephonyCallbackLocked(subTm, slotIdx, s.subId, sessionGen);
             }
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private byte readLegacyNetworkTech(TelephonyManager subTm) {
+        if (subTm == null || !hasReadPhoneState(app)) return TECH_NONE;
+        int nt = TelephonyManager.NETWORK_TYPE_UNKNOWN;
+        try {
+            nt = subTm.getDataNetworkType();
+            if (nt == TelephonyManager.NETWORK_TYPE_UNKNOWN) {
+                nt = subTm.getNetworkType();
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return mapNetworkTech(nt, 0);
     }
 
     private void clearCallbacksLocked(TelephonyManager tm) {
@@ -432,9 +451,9 @@ final class CellularLink {
         callbacks.clear();
     }
 
-    private void registerTelephonyCallbackLocked(TelephonyManager subTm, int slotIdx, int subId) {
+    private void registerTelephonyCallbackLocked(TelephonyManager subTm, int slotIdx, int subId, int gen) {
         if (Build.VERSION.SDK_INT >= 31) {
-            android.telephony.TelephonyCallback cb = new Api31Callback(slotIdx);
+            android.telephony.TelephonyCallback cb = new Api31Callback(slotIdx, gen);
             try {
                 subTm.registerTelephonyCallback(executor, cb);
                 callbacks.put(subId, cb);
@@ -443,10 +462,11 @@ final class CellularLink {
             }
         } else {
             try {
-                PhoneStateListener listener = new LegacyListener(slotIdx);
+                PhoneStateListener listener = new LegacyListener(slotIdx, gen, subTm);
                 subTm.listen(listener,
                         PhoneStateListener.LISTEN_SIGNAL_STRENGTHS
-                                | PhoneStateListener.LISTEN_SERVICE_STATE);
+                                | PhoneStateListener.LISTEN_SERVICE_STATE
+                                | PhoneStateListener.LISTEN_DATA_CONNECTION_STATE);
                 callbacks.put(subId, listener);
             } catch (RuntimeException e) {
                 Log.w(TAG, "cellular: PhoneStateListener refused for slot " + slotIdx + ": " + e.getMessage());
@@ -459,47 +479,63 @@ final class CellularLink {
             android.telephony.TelephonyCallback.ServiceStateListener,
             android.telephony.TelephonyCallback.DisplayInfoListener {
         private final int slotIdx;
+        private final int gen;
 
-        Api31Callback(int slotIdx) {
+        Api31Callback(int slotIdx, int gen) {
             this.slotIdx = slotIdx;
+            this.gen = gen;
         }
 
         @Override
         public void onSignalStrengthsChanged(SignalStrength signalStrength) {
-            updateSignal(slotIdx, signalStrength);
+            updateSignal(slotIdx, signalStrength, gen);
         }
 
         @Override
         public void onServiceStateChanged(ServiceState state) {
-            updateServiceState(slotIdx, state);
+            updateServiceState(slotIdx, state, gen, null);
         }
 
         @Override
         public void onDisplayInfoChanged(TelephonyDisplayInfo info) {
-            updateDisplayInfo(slotIdx, info);
+            updateDisplayInfo(slotIdx, info, gen);
         }
     }
 
     @SuppressWarnings("deprecation")
     private final class LegacyListener extends PhoneStateListener {
         private final int slotIdx;
+        private final int gen;
+        private final TelephonyManager subTm;
 
-        LegacyListener(int slotIdx) {
+        LegacyListener(int slotIdx, int gen, TelephonyManager subTm) {
             this.slotIdx = slotIdx;
+            this.gen = gen;
+            this.subTm = subTm;
         }
 
         @Override
         public void onSignalStrengthsChanged(SignalStrength signalStrength) {
-            updateSignal(slotIdx, signalStrength);
+            updateSignal(slotIdx, signalStrength, gen);
         }
 
         @Override
         public void onServiceStateChanged(ServiceState state) {
-            updateServiceState(slotIdx, state);
+            updateServiceState(slotIdx, state, gen, subTm);
+        }
+
+        @Override
+        public void onDataConnectionStateChanged(int state, int networkType) {
+            byte tech = mapNetworkTech(networkType, 0);
+            synchronized (lock) {
+                if (!started || sessionGen != gen || slotIdx < 0 || slotIdx >= MAX_SIMS) return;
+                slots[slotIdx].networkTech = tech;
+            }
+            publish();
         }
     }
 
-    private void updateSignal(int slotIdx, SignalStrength ss) {
+    private void updateSignal(int slotIdx, SignalStrength ss, int gen) {
         if (ss == null || slotIdx < 0 || slotIdx >= MAX_SIMS) return;
         int level = Math.max(0, Math.min(4, ss.getLevel()));
         int dbm = 0;
@@ -513,13 +549,14 @@ final class CellularLink {
             }
         }
         synchronized (lock) {
+            if (!started || sessionGen != gen) return;
             slots[slotIdx].signalLevel = (byte) level;
             slots[slotIdx].dbm = dbm;
         }
         publish();
     }
 
-    private void updateServiceState(int slotIdx, ServiceState state) {
+    private void updateServiceState(int slotIdx, ServiceState state, int gen, TelephonyManager subTm) {
         if (state == null || slotIdx < 0 || slotIdx >= MAX_SIMS) return;
         byte svc;
         switch (state.getState()) {
@@ -537,16 +574,21 @@ final class CellularLink {
                 break;
         }
         synchronized (lock) {
+            if (!started || sessionGen != gen) return;
             slots[slotIdx].serviceState = svc;
             slots[slotIdx].roaming = state.getRoaming();
+            if (Build.VERSION.SDK_INT < 31 && subTm != null) {
+                slots[slotIdx].networkTech = readLegacyNetworkTech(subTm);
+            }
         }
         publish();
     }
 
-    private void updateDisplayInfo(int slotIdx, TelephonyDisplayInfo info) {
+    private void updateDisplayInfo(int slotIdx, TelephonyDisplayInfo info, int gen) {
         if (info == null || slotIdx < 0 || slotIdx >= MAX_SIMS) return;
         byte tech = mapNetworkTech(info.getNetworkType(), info.getOverrideNetworkType());
         synchronized (lock) {
+            if (!started || sessionGen != gen) return;
             slots[slotIdx].networkTech = tech;
         }
         publish();
@@ -601,6 +643,7 @@ final class CellularLink {
         int flags = 0;
         if (hasReadPhoneState(app)) flags |= FLAG_PERMISSION_GRANTED;
         synchronized (lock) {
+            if (!started) return;
             if (airplaneMode) flags |= FLAG_AIRPLANE_MODE;
             if (mobileDataEnabled) flags |= FLAG_MOBILE_DATA_ENABLED;
             if (cellularActive) flags |= FLAG_CELLULAR_ACTIVE;

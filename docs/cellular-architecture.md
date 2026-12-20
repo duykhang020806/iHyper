@@ -1,29 +1,37 @@
-# Native Cellular & Dual-SIM Architecture (`CellularLink`, Phase 1)
+# Native Cellular & Dual-SIM Architecture (`CellularLink`, Read-Only)
 
-## 1. Root Cause Why Native iOS Cellular UI Is Absent Today
-Verified against `tiann/iDroid` `upstream/main` (`225b97ce`):
-1. **`tools/fwprep/launchd.go:175-177`** explicitly disables:
-   - `com.apple.CommCenter`
-   - `com.apple.CommCenterMobileHelper`
-   - `com.apple.telephonyutilities.callservicesd`
-2. **`tools/fwprep/registry.go:526-529`** drops the `baseband` device-tree node so `launchd` treats the guest as a Wi-Fi-only device instead of stalling waiting for a physical Apple baseband.
+## 1. Root Cause Why Native iOS Cellular UI Is Absent
+Verified against `tiann/iDroid` `upstream/main`:
+1. **`tools/fwprep/launchd.go`** disables `com.apple.CommCenter`, `com.apple.CommCenterMobileHelper`, and `com.apple.telephonyutilities.callservicesd`.
+2. **`tools/fwprep/registry.go`** drops the `baseband` device-tree node so `launchd` does not stall waiting for a physical Apple baseband.
 
-Because `CommCenter` is disabled and there is no `com.apple.commcenter.coretelephony.xpc` Mach service, `SpringBoard`, `Preferences`, and `ControlCenter` all see a non-cellular device (no signal bars, no **Cellular / Mobile Data** row in Settings, no cellular tile state).
+Without a `com.apple.commcenter.coretelephony.xpc` / `com.apple.commcenter.xpc` Mach service, `SpringBoard` and `ControlCenter` report no cellular service despite Android providing Internet access.
 
-## 2. Phase 1 Implemented Bridge (Read-Only, Event-Driven, Zero Sensitive IDs)
-Following `BatteryLink` / `LocationLink` conventions:
+## 2. Implemented Architecture (iPhone-Only, Read-Only, Zero Sensitive IDs)
 - **Android Host (`app/src/dev/idroid/panel/CellularLink.java`):**
-  - Event-driven via `SubscriptionManager.OnSubscriptionsChangedListener`, `TelephonyCallback` (API 31+, `SignalStrengthsListener` / `ServiceStateListener` / `DisplayInfoListener` for **4G/LTE/5G**), `PhoneStateListener` fallback (API 26–30), `ConnectivityManager.NetworkCallback` (cellular vs Wi-Fi active transport), and `Intent.ACTION_AIRPLANE_MODE_CHANGED`.
-  - **Zero polling**, **zero privileged APIs**.
+  - Strictly scoped to `Device.PHONE` (and `PackageManager.FEATURE_TELEPHONY` for permission requests). Never prompts or collects SIM state on Wi-Fi-only iPad, Mac, or Watch guests.
+  - Lifecycle tied directly to `Kernel.java` alongside `WifiLink` (start on boot/reattach; stop on shutdown, device switch, deletion, unexpected exit, and `MainActivity` setup redirect). Stale callbacks from stopped sessions are discarded via `sessionGen` and `!started`.
+  - Event-driven via `SubscriptionManager.OnSubscriptionsChangedListener` (dispatched on the main `Looper` executor for API 30+), `TelephonyCallback` (API 31+, `SignalStrengthsListener` / `ServiceStateListener` / `DisplayInfoListener`), `PhoneStateListener` fallback (API 26–30, including `LISTEN_DATA_CONNECTION_STATE` and `getDataNetworkType()`/`getNetworkType()` mapping), `ConnectivityManager.NetworkCallback`, and `Intent.ACTION_AIRPLANE_MODE_CHANGED`.
+  - Guards `SignalStrength.getCellSignalStrengths()` with `Build.VERSION.SDK_INT >= 29`.
   - **Privacy boundary:** never reads IMSI, ICCID, IMEI, MSISDN/phone number, cell ID, or LAC/TAC.
-  - Optional `READ_PHONE_STATE` permission (`app/AndroidManifest.xml`, `hardware.telephony required="false"`). Gracefully reports `permission_granted=0` and transport/airplane flags if denied.
-  - Multiplexed onto the existing `battery.sock` Unix socket via `BatteryLink.post(app, record)` (`SO_PEERCRED` UID checked, automatic reconnect, zero extra listener thread).
-- **`ikernel` (`kernel/cellular.h`, `kernel/cellular.cpp`, `kernel/hostlink.cpp`, `kernel/main.cpp`):**
-  - Fixed-size little-endian `'IDCL'` (`0x4c434449`) record: 4-byte magic + **184-byte `Report`** (`SimSlot[2]`, 80 bytes each).
-  - Strict bounds validation (`valid_report()`) before storing into `shm::alloc` shared state with generation counter + `shm::wake_all` (0% idle CPU).
+  - Multiplexed onto the existing `battery.sock` Unix socket via `BatteryLink.post(app, record)` (`'IDCL'`, filtered to `Device.PHONE` only).
+- **`ikernel` (`kernel/cellular.{h,cpp}`, `kernel/hostlink.cpp`, `kernel/bsd_sysctl.cpp`):**
+  - Fixed-size little-endian `'IDCL'` (`0x4c434449`) record: 4-byte magic + 184-byte `Report` (`SimSlot[2]`, 80 bytes each).
+  - Strict bounds validation (`valid_report()`) before publishing into `shm::alloc` shared state with generation counter + `shm::wake_all`.
+  - Exposes read-only `net.idroid.cellular` and blocking `net.idroid.cellular.wait` (`ENOENT` outside `identity::phone()`, `EPERM` when `euid != 0`).
+  - `wait_for_change()` samples `wake` before checking `generation` in a finite `CLOCK_BOOTTIME` deadline loop (matching `kernel/sensors.cpp`) so concurrent updates cannot be missed.
+- **Guest Daemon (`guest/cellular/idroid-cellular.m`, `tools/fwprep/launchd.go`):**
+  - Read-only `CoreTelephony` XPC compatibility daemon serving `com.apple.commcenter.coretelephony.xpc` (NSXPC) and `com.apple.commcenter.xpc` (raw XPC).
+  - Blocks in `net.idroid.cellular.wait` (0% idle CPU) and pushes live updates to both NSXPC clients (`CoreTelephonyClientDelegateProxyInterface`) and registered raw `kCTEventIndicatorSignalStrength` subscribers (removed on peer disconnect/error).
+  - Unset default voice slot (`-1`) returns `nil` consistently across `CTXPCGetDefaultVoiceRequest` and `getUserDefaultVoiceSubscriptionContext`.
+  - Unsupported CoreTelephony requests either invoke their reply block with `ENOTSUP` (via Apple Block ABI signature inspection in `forwardInvocation:`) or invalidate the connection so clients never hang.
+  - Private `CoreTelephony` interface names and raw indicator keys (`kCTEventIndicatorSignalStrength`, `kCTIndicatorsGradedSignalStrength`, `kCTIndicatorsSignalStrengthDisplayValue`, `kCTIndicatorsSignalStrengthMaxDisplayValue`, `kCTIndicatorsRawSignalStrength`) were observed on iOS 27.2.1 (`24B156`).
+- **SpringBoard Adapter (`guest/cellular/CellularCompat.m`, `kernel/proc.cpp`):**
+  - Loaded **only** into iPhone `SpringBoard.app` via `DYLD_INSERT_LIBRARIES`.
+  - Derives `STTelephonyStateProvider.isDualSIMEnabled` from live `_slot1SubscriptionContext` / `_slot2SubscriptionContext`, syncs `_cachedDualSIMEnabled`, and clears `_cachedRadioModuleDead` / suppression flags so SpringBoard renders real bars instead of `SOS`.
+  - Leaves Control Center layout, `CCUIStatusBar`, scrolling, clipping, and animations completely stock.
 
-## 3. Remaining Blockers (Honest Scope — Not Faked)
-1. **Native iOS Guest UI (SpringBoard bars, Settings → Cellular, Control Center tile):**
-   - Requires implementing a minimal `com.apple.commcenter.coretelephony.xpc` Mach service compatible with iOS 27's private `CoreTelephony` XPC protocol plus matching `MobileGestalt` (`cellular-telephony`) capabilities so `SpringBoard` / `STTelephonyStateProvider` / `Preferences` consume `kernel/cellular` state natively — **without** pretending an Apple baseband exists and **without** drawing a fake status bar overlay.
-2. **Phase 2 Cellular Controls (Mobile Data toggle / Default Data SIM switching):**
-   - On standard non-root Android, `TelephonyManager.setDataEnabled()` and switching default data subscriptions require privileged `MODIFY_PHONE_STATE` / carrier / system permissions. Standard apps cannot toggle mobile data or switch active data SIM directly.
+## 3. Scope & Remaining Limitations
+- **Read-only only:** no voice calling, emergency calling, SMS, Personal Hotspot, satellite, or mobile-data/default-SIM write controls.
+- **`Settings → Cellular` excluded:** `Preferences.app` and `MobileGestalt` are untouched; the subpage currently freezes `Preferences.app` on a separate experimental branch.
+- **Coordination:** Open PR `#2419` covers overlapping single-SIM status display via `SystemStatus` publishing; consolidating onto one bridge/daemon while preserving simultaneous Dual-SIM support is recommended.

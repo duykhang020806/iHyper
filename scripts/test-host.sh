@@ -388,7 +388,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/sensorstest ]; then
     tests/host/sensorstest.cpp kernel/sensors.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/sensorstest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/cellulartest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/cellulartest.cpp kernel/cellular.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp -o build/host/cellulartest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/memobjsnapshotpintest ]; then

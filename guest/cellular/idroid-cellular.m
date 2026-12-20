@@ -84,6 +84,46 @@ _Static_assert(sizeof(struct Value) == 192, "net.idroid.cellular layout");
 static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct Value g_state;
 static BOOL g_has_state = NO;
+static dispatch_queue_t g_raw_xpc_queue = nil;
+static NSMutableArray* g_raw_signal_peers = nil;
+
+static xpc_object_t make_signal_event(const struct Value* v) {
+  if (!v) return NULL;
+  int ds = v->report.default_data_slot;
+  if (ds < 0 || ds >= 2 || !v->report.slots[ds].present) {
+    ds = v->report.slots[0].present ? 0 : (v->report.slots[1].present ? 1 : 0);
+  }
+  const struct SimSlot* s = &v->report.slots[ds];
+  BOOL airplane = (v->report.flags & kFlagAirplaneMode) != 0;
+  BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
+  int bars = inService ? (int)s->signal_level : 0;
+
+  // Private CoreTelephony raw indicator dictionary keys observed in iOS 27.2.1
+  // SpringBoard / ControlCenterUI (see docs/cellular-architecture.md).
+  xpc_object_t ev = xpc_dictionary_create(NULL, NULL, 0);
+  xpc_dictionary_set_string(ev, "kEvent", "kCTEventIndicatorSignalStrength");
+  xpc_object_t info = xpc_dictionary_create(NULL, NULL, 0);
+  xpc_dictionary_set_int64(info, "kCTIndicatorsGradedSignalStrength", bars);
+  xpc_dictionary_set_int64(info, "kCTIndicatorsSignalStrengthDisplayValue", bars);
+  xpc_dictionary_set_int64(info, "kCTIndicatorsSignalStrengthMaxDisplayValue", 4);
+  xpc_dictionary_set_int64(info, "kCTIndicatorsRawSignalStrength", s->dbm);
+  xpc_dictionary_set_value(ev, "kCTEventInfo", info);
+  return ev;
+}
+
+static void broadcast_raw_signal_update(const struct Value* v) {
+  if (!v || !g_raw_xpc_queue) return;
+  struct Value copy = *v;
+  dispatch_async(g_raw_xpc_queue, ^{
+    if (!g_raw_signal_peers || g_raw_signal_peers.count == 0) return;
+    xpc_object_t ev = make_signal_event(&copy);
+    if (!ev) return;
+    for (id obj in [g_raw_signal_peers copy]) {
+      xpc_connection_t peer = (xpc_connection_t)obj;
+      xpc_connection_send_message(peer, ev);
+    }
+  });
+}
 
 static NSString* g_sim_ready = @"kCTSIMSupportSIMStatusReady";
 static NSString* g_sim_absent = @"kCTSIMSupportSIMStatusNotInserted";
@@ -636,10 +676,12 @@ static Protocol* find_delegate_protocol(void) {
     return;
   }
   if ([clsName isEqualToString:@"CTXPCGetDefaultVoiceRequest"]) {
-    int vs = (v.report.default_voice_slot == 1) ? 1 : 0;
-    id ctx = make_context(vs, &v.report.slots[vs], &v.report);
-    id resp = make_response(@"CTXPCGetDefaultVoiceResponse", @"initWithContext:", ctx);
-    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
+    int vs = v.report.default_voice_slot;
+    id ctx = (vs >= 0 && vs < 2 && v.report.slots[vs].present)
+                 ? make_context(vs, &v.report.slots[vs], &v.report)
+                 : nil;
+    id resp = ctx ? make_response(@"CTXPCGetDefaultVoiceResponse", @"initWithContext:", ctx) : nil;
+    if (completion) completion(resp, nil);
     return;
   }
   if ([clsName isEqualToString:@"CTXPCSimStatusRequest"]) {
@@ -747,8 +789,91 @@ static Protocol* find_delegate_protocol(void) {
   return [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
 }
 
+// Apple Block ABI layout (clang Block-ABI-Apple.txt) used to inspect reply
+// block arity/signature in forwardInvocation: so unsupported CoreTelephony
+// XPC requests always complete cleanly instead of leaving clients blocked.
+struct idroid_block_descriptor_1 {
+  unsigned long int reserved;
+  unsigned long int size;
+};
+struct idroid_block_descriptor_2 {
+  void (*copy_helper)(void* dst, void* src);
+  void (*dispose_helper)(void* src);
+};
+struct idroid_block_layout {
+  void* isa;
+  volatile int32_t flags;
+  int32_t reserved;
+  void (*invoke)(void*, ...);
+  struct idroid_block_descriptor_1* descriptor;
+};
+
+static const char* idroid_block_signature(id block) {
+  if (!block) return NULL;
+  struct idroid_block_layout* b = (__bridge struct idroid_block_layout*)block;
+  if (!(b->flags & (1 << 30))) return NULL;  // BLOCK_HAS_SIGNATURE
+  uintptr_t ptr = (uintptr_t)b->descriptor + sizeof(struct idroid_block_descriptor_1);
+  if (b->flags & (1 << 25)) ptr += sizeof(struct idroid_block_descriptor_2);  // BLOCK_HAS_COPY_DISPOSE
+  return *(const char**)ptr;
+}
+
 - (void)forwardInvocation:(NSInvocation*)inv {
-  (void)unsupported_error(inv.selector);
+  NSError* err = unsupported_error(inv.selector);
+  NSMethodSignature* sig = inv.methodSignature;
+  NSUInteger argc = sig.numberOfArguments;
+  BOOL replied = NO;
+  if (argc >= 3) {
+    const char* lastType = [sig getArgumentTypeAtIndex:argc - 1];
+    if (lastType && lastType[0] == '@') {
+      __unsafe_unretained id maybeBlock = nil;
+      [inv getArgument:&maybeBlock atIndex:(NSInteger)(argc - 1)];
+      const char* blockSig = maybeBlock ? idroid_block_signature(maybeBlock) : NULL;
+      if (blockSig) {
+        @try {
+          NSMethodSignature* bsig = [NSMethodSignature signatureWithObjCTypes:blockSig];
+          if (bsig && bsig.methodReturnType && bsig.methodReturnType[0] == 'v') {
+            NSUInteger bargs = bsig.numberOfArguments;
+            if (bargs == 2) {
+              ((void (^)(NSError*))maybeBlock)(err);
+              replied = YES;
+            } else if (bargs == 3) {
+              const char* t1 = [bsig getArgumentTypeAtIndex:1];
+              if (t1 && (t1[0] == 'B' || t1[0] == 'c')) {
+                ((void (^)(BOOL, NSError*))maybeBlock)(NO, err);
+                replied = YES;
+              } else if (t1 && t1[0] == '@') {
+                ((void (^)(id, NSError*))maybeBlock)(nil, err);
+                replied = YES;
+              } else if (t1 && (t1[0] == 'q' || t1[0] == 'i' || t1[0] == 'Q' || t1[0] == 'I')) {
+                ((void (^)(NSInteger, NSError*))maybeBlock)(0, err);
+                replied = YES;
+              }
+            } else if (bargs == 4) {
+              const char* t1 = [bsig getArgumentTypeAtIndex:1];
+              const char* t2 = [bsig getArgumentTypeAtIndex:2];
+              if (t1 && t2 && (t1[0] == 'B' || t1[0] == 'c') && t2[0] == '@') {
+                ((void (^)(BOOL, id, NSError*))maybeBlock)(NO, nil, err);
+                replied = YES;
+              } else if (t1 && t2 && t1[0] == '@' && t2[0] == '@') {
+                ((void (^)(id, id, NSError*))maybeBlock)(nil, nil, err);
+                replied = YES;
+              }
+            }
+          }
+        } @catch (NSException* e) {
+          (void)e;
+        }
+      }
+    }
+  }
+  if (!replied) {
+    NSString* selName = NSStringFromSelector(inv.selector);
+    if ([selName containsString:@"completion:"] || [selName containsString:@"reply:"] ||
+        [selName containsString:@"handler:"]) {
+      NSXPCConnection* conn = [NSXPCConnection currentConnection];
+      if (conn) [conn invalidate];
+    }
+  }
 }
 
 @end
@@ -776,11 +901,14 @@ static void reader_loop(IdroidCellularService* service) {
     g_has_state = YES;
     pthread_mutex_unlock(&g_state_mu);
     [service broadcastStateChange];
+    broadcast_raw_signal_update(&v);
   }
 }
 
 static void start_raw_xpc_listener(void) {
   dispatch_queue_t q = dispatch_queue_create("dev.idroid.cellular.rawxpc", DISPATCH_QUEUE_SERIAL);
+  g_raw_xpc_queue = q;
+  g_raw_signal_peers = [NSMutableArray array];
   xpc_connection_t listener = idroid_mach_listener(kRawXpcServiceName, q, XPC_CONNECTION_MACH_SERVICE_LISTENER);
   if (!listener) return;
   xpc_connection_set_event_handler(listener, ^(xpc_object_t event) {
@@ -788,32 +916,37 @@ static void start_raw_xpc_listener(void) {
     xpc_connection_t peer = (xpc_connection_t)event;
     xpc_connection_set_target_queue(peer, q);
     xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
-      if (xpc_get_type(msg) != XPC_TYPE_DICTIONARY) return;
+      xpc_type_t mtype = xpc_get_type(msg);
+      if (mtype == XPC_TYPE_ERROR) {
+        [g_raw_signal_peers removeObject:peer];
+        return;
+      }
+      if (mtype != XPC_TYPE_DICTIONARY) return;
       xpc_object_t reply = xpc_dictionary_create_reply(msg);
-      if (!reply) return;
       struct Value v;
       BOOL have = snapshot_state(&v);
       const char* reqName = xpc_dictionary_get_string(msg, "kRequest");
+      if (reqName && strcmp(reqName, "kRegisterNotification") == 0) {
+        const char* evName = xpc_dictionary_get_string(msg, "kEvent");
+        if (evName && strcmp(evName, "kCTEventIndicatorSignalStrength") == 0) {
+          if (![g_raw_signal_peers containsObject:peer]) {
+            [g_raw_signal_peers addObject:peer];
+          }
+          if (have) {
+            xpc_object_t ev = make_signal_event(&v);
+            if (ev) xpc_connection_send_message(peer, ev);
+          }
+        }
+        if (reply) xpc_connection_send_message(peer, reply);
+        return;
+      }
+      if (!reply) return;
       if (have && reqName) {
         const struct SimSlot* s = &v.report.slots[(v.report.default_data_slot == 1) ? 1 : 0];
         BOOL airplane = (v.report.flags & kFlagAirplaneMode) != 0;
         BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
         BOOL dataOn = (v.report.flags & kFlagMobileDataEnabled) != 0;
-        if (strcmp(reqName, "kRegisterNotification") == 0) {
-          const char* evName = xpc_dictionary_get_string(msg, "kEvent");
-          if (evName && strcmp(evName, "kCTEventIndicatorSignalStrength") == 0) {
-            xpc_object_t ev = xpc_dictionary_create(NULL, NULL, 0);
-            xpc_dictionary_set_string(ev, "kEvent", "kCTEventIndicatorSignalStrength");
-            xpc_object_t info = xpc_dictionary_create(NULL, NULL, 0);
-            int bars = inService ? (int)s->signal_level : 0;
-            xpc_dictionary_set_int64(info, "kCTIndicatorsGradedSignalStrength", bars);
-            xpc_dictionary_set_int64(info, "kCTIndicatorsSignalStrengthDisplayValue", bars);
-            xpc_dictionary_set_int64(info, "kCTIndicatorsSignalStrengthMaxDisplayValue", 4);
-            xpc_dictionary_set_int64(info, "kCTIndicatorsRawSignalStrength", s->dbm);
-            xpc_dictionary_set_value(ev, "kCTEventInfo", info);
-            xpc_connection_send_message(peer, ev);
-          }
-        } else if (strcmp(reqName, "kRegistrationGetProperty") == 0) {
+        if (strcmp(reqName, "kRegistrationGetProperty") == 0) {
           if (xpc_dictionary_get_value(msg, "kRegistrationStatus")) {
             const char* st = (!inService ? g_reg_none : s->roaming ? g_reg_roam : g_reg_home).UTF8String;
             xpc_dictionary_set_string(reply, "kRegistrationStatus", st);

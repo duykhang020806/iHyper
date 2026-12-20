@@ -307,8 +307,10 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         visible = self;
         if (!Device.current(this).wifiBridge()) WifiLink.stop();
+        if (Device.current(this) != Device.PHONE) CellularLink.stop();
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             WifiLink.stop();
+            CellularLink.stop();
             startActivity(new android.content.Intent(this, SetupActivity.class));
             finish();
             return;
@@ -316,7 +318,7 @@ public final class MainActivity extends Activity {
         displayManager = getSystemService(DisplayManager.class);
         powerManager = getSystemService(android.os.PowerManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
-        if (Device.current(this).ios()) CellularLink.start(this);  // read-only Dual-SIM state ('IDCL')
+        if (Device.current(this) == Device.PHONE) CellularLink.start(this);  // read-only Dual-SIM state ('IDCL')
         else CellularLink.stop();
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
@@ -368,7 +370,7 @@ public final class MainActivity extends Activity {
                     == android.content.pm.PackageManager.PERMISSION_GRANTED
                     || getSharedPreferences("panel", MODE_PRIVATE).getBoolean("location-asked", false);
             LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
-            if (locDone) {
+            if (device == Device.PHONE && locDone) {
                 CellularLink.ask(this);  // optional read-only Dual-SIM signal state (asked once)
             }
         } else if (device == Device.MAC) LocationLink.askWifi(this);  // real SSID in macOS Wi-Fi
@@ -1267,7 +1269,7 @@ public final class MainActivity extends Activity {
         else if (request == LocationLink.REQUEST) {
             if (Device.current(this).ios()) {
                 LocationLink.start(this);
-                CellularLink.ask(this);
+                if (Device.current(this) == Device.PHONE) CellularLink.ask(this);
             } else if (Device.current(this) == Device.MAC)
                 WifiLink.refresh();
         } else if (request == CellularLink.REQUEST)

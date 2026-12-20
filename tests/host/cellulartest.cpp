@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 #include "../../kernel/cellular.h"
+#include "../../kernel/shm.h"
 
 namespace {
 
@@ -102,6 +106,40 @@ int main() {
   bad = dual;
   bad.slots[0].carrier_len = kMaxCarrierBytes;
   check(!valid_report(bad), "carrier_len >= 64 rejected");
+
+  // Exercise report(), current(), and wait_for_change() including a concurrent
+  // publication racing with the blocking wait.
+  idroid::shm::init();
+  init();
+  Report out{};
+  uint32_t gen = 0;
+  check(!current(&out, &gen), "current() false before first report");
+  check(!wait_for_change(0, 20, &out, &gen), "wait_for_change() times out before first report");
+
+  report(single);
+  check(current(&out, &gen) && gen == 1 && out.active_sim_count == 1,
+        "first report stored with gen=1");
+  check(wait_for_change(0, 0, &out, &gen) && gen == 1,
+        "wait_for_change(0, 0) returns existing gen=1 immediately");
+  check(!wait_for_change(1, 20, &out, &gen),
+        "wait_for_change(1, 20) times out with no new report");
+
+  // Concurrent publish during blocking wait must wake immediately and return gen=2.
+  std::atomic<bool> waiter_done{false};
+  std::thread pub([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    report(dual);
+  });
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool woke = wait_for_change(1, 2000, &out, &gen);
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+  waiter_done.store(true);
+  pub.join();
+  check(woke && gen == 2 && out.active_sim_count == 2,
+        "wait_for_change() woke with concurrent gen=2 dual report");
+  check(elapsed_ms < 1000, "wait_for_change() did not miss wakeup or hit full timeout");
 
   if (failures) {
     std::fprintf(stderr, "cellulartest: %d failure(s)\n", failures);
