@@ -20,7 +20,7 @@ D="$O/idroid-cellular-compat.dylib.new"
 rm -f "$D"
 xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-arc -Wall \
   -dynamiclib -install_name /usr/libexec/idroid-cellular-compat.dylib \
-  -framework Foundation guest/cellular/CellularCompat.m -o "$D"
+  -framework Foundation -framework CoreGraphics guest/cellular/CellularCompat.m -o "$D"
 codesign -f -s - "$D"
 mv "$D" "$O/idroid-cellular-compat.dylib"
 ls -l "$O/idroid-cellular-compat.dylib"
