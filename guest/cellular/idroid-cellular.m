@@ -821,6 +821,33 @@ static NSMethodSignature* protocol_signature_for_selector(SEL sel) {
   return [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
 }
 
+// Read-only signature inspection strictly for diagnostic logging (never used to
+// guess argument types or invoke unknown blocks).
+struct diag_block_desc1 {
+  unsigned long int reserved;
+  unsigned long int size;
+};
+struct diag_block_desc2 {
+  void (*copy_helper)(void*, void*);
+  void (*dispose_helper)(void*);
+};
+struct diag_block_layout {
+  void* isa;
+  volatile int32_t flags;
+  int32_t reserved;
+  void (*invoke)(void*, ...);
+  struct diag_block_desc1* descriptor;
+};
+static const char* diag_block_sig(id block) {
+  if (!block) return "null";
+  struct diag_block_layout* b = (__bridge struct diag_block_layout*)block;
+  if (!(b->flags & (1 << 30))) return "no-sig";
+  uintptr_t ptr = (uintptr_t)b->descriptor + sizeof(struct diag_block_desc1);
+  if (b->flags & (1 << 25)) ptr += sizeof(struct diag_block_desc2);
+  const char* s = *(const char**)ptr;
+  return s ? s : "empty";
+}
+
 - (void)forwardInvocation:(NSInvocation*)inv {
   (void)unsupported_error(inv.selector);
   NSMethodSignature* protoSig = protocol_signature_for_selector(inv.selector);
@@ -833,21 +860,34 @@ static NSMethodSignature* protocol_signature_for_selector(SEL sel) {
     if (!s_hits) s_hits = [NSMutableDictionary dictionary];
     NSUInteger n = [s_hits[selName] unsignedIntegerValue] + 1;
     s_hits[selName] = @(n);
-    if (n <= 3 || (n % 100) == 0) {
+    if (n <= 3) {
       BOOL hasBlock = NO;
       const char* lastType = "";
-      if (protoSig && protoSig.numberOfArguments >= 3) {
-        const char* lt = [protoSig getArgumentTypeAtIndex:protoSig.numberOfArguments - 1];
-        if (lt) {
-          lastType = lt;
-          hasBlock = (lt[0] == '@' && lt[1] == '?');
+      const char* bsig = "n/a";
+      NSMutableString* allTypes = [NSMutableString string];
+      if (protoSig) {
+        [allTypes appendFormat:@"ret=%s", protoSig.methodReturnType ?: "?"];
+        for (NSUInteger i = 0; i < protoSig.numberOfArguments; i++) {
+          [allTypes appendFormat:@" [%lu]=%s", (unsigned long)i, [protoSig getArgumentTypeAtIndex:i] ?: "?"];
+        }
+        if (protoSig.numberOfArguments >= 3) {
+          const char* lt = [protoSig getArgumentTypeAtIndex:protoSig.numberOfArguments - 1];
+          if (lt) {
+            lastType = lt;
+            hasBlock = (lt[0] == '@' && lt[1] == '?');
+            if (hasBlock) {
+              __unsafe_unretained id blk = nil;
+              [inv getArgument:&blk atIndex:(NSInteger)(protoSig.numberOfArguments - 1)];
+              bsig = diag_block_sig(blk);
+            }
+          }
         }
       }
       FILE* f = fopen("/var/tmp/idroid-cellular-diag.log", "a");
       if (f) {
-        fprintf(f, "MISS sel=%s hits=%lu pid=%d proto=%d hasBlock=%d last=%s\n",
+        fprintf(f, "MISS sel=%s hits=%lu pid=%d proto=%d hasBlock=%d last=%s bsig=%s types=(%s)\n",
                 selName.UTF8String, (unsigned long)n, conn ? conn.processIdentifier : -1,
-                protoSig ? 1 : 0, hasBlock ? 1 : 0, lastType);
+                protoSig ? 1 : 0, hasBlock ? 1 : 0, lastType, bsig, allTypes.UTF8String);
         fclose(f);
       }
     }
