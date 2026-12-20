@@ -936,6 +936,26 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
   if (completion) completion(cap, nil);
 }
 
+- (void)isHighDataModeSupported:(id)ctx completion:(void (^)(BOOL supported, NSError* error))completion {
+  (void)ctx;
+  if (completion) completion(NO, nil);
+}
+
+- (void)isLowDataModeSupported:(id)ctx completion:(void (^)(BOOL supported, NSError* error))completion {
+  (void)ctx;
+  if (completion) completion(NO, nil);
+}
+
+- (void)getCellularDataIsEnabled:(void (^)(BOOL enabled, NSError* error))completion {
+  struct Value v;
+  BOOL on = snapshot_state(&v) && (v.report.flags & kFlagMobileDataEnabled) != 0;
+  if (completion) completion(on, nil);
+}
+
+- (void)getDataSettings:(void (^)(id settings, NSError* error))completion {
+  if (completion) completion(nil, unsupported_error(_cmd));
+}
+
 - (void)getStewieSupport:(void (^)(id support, NSError* error))completion {
   if (completion) completion(nil, unsupported_error(_cmd));
 }
