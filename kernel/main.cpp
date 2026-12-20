@@ -17,6 +17,7 @@
 #include "aks.h"
 #include "avc.h"
 #include "battery.h"
+#include "cellular.h"
 #include "bluetooth.h"
 #include "bluetooth_audio.h"
 #include "cpu_topo.h"
@@ -364,6 +365,7 @@ int main(int argc, char** argv) {
   trap::init_boot_session_uuid();  // before the first fork: single boot-wide kern.bootsessionuuid
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
+  cellular::init(); // read-only Dual-SIM state mirrored over the battery link
   sensors::init();  // the same for location fixes
   wifi::init();
   torch::init();  // before the first fork: shared torch state and requests
