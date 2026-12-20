@@ -9,6 +9,7 @@
   <key>platform-application</key><true/>
   <key>com.apple.private.security.no-sandbox</key><true/>
   <key>com.apple.commcenter.coretelephony.xpc</key><true/>
+  <key>com.apple.commcenter.xpc</key><true/>
   <key>com.apple.security.iokit-user-client-class</key><array/>
 </dict>
 </plist>

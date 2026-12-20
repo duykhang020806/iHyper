@@ -19,16 +19,54 @@
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <xpc/xpc.h>
+
+extern xpc_connection_t idroid_mach_listener(const char*, dispatch_queue_t, uint64_t)
+    __asm__("_xpc_connection_create_mach_service");
 
 static NSString* const kCellularServiceName = @"com.apple.commcenter.coretelephony.xpc";
+static const char kRawXpcServiceName[] = "com.apple.commcenter.xpc";
+static const char kLogPath[] = "/private/var/log/idroid-cellular.log";
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static size_t g_log_bytes = 0;
+static const size_t kMaxLogBytes = 128 * 1024;
+
+static void cell_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void cell_log(const char* fmt, ...) {
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+  va_end(ap);
+  if (n <= 0) return;
+  if ((size_t)n >= sizeof(buf) - 1) n = (int)(sizeof(buf) - 2);
+  buf[n++] = '\n';
+  buf[n] = '\0';
+
+  pthread_mutex_lock(&g_log_mu);
+  if (g_log_bytes < kMaxLogBytes) {
+    int fd = open(kLogPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+      (void)write(fd, buf, (size_t)n);
+      close(fd);
+      g_log_bytes += (size_t)n;
+    }
+  }
+  pthread_mutex_unlock(&g_log_mu);
+  NSLog(@"%s", buf);
+}
 static const uint32_t kFlagPermissionGranted = 1u << 0;
 static const uint32_t kFlagAirplaneMode = 1u << 1;
 static const uint32_t kFlagMobileDataEnabled = 1u << 2;
@@ -302,19 +340,19 @@ static id make_data_status(const struct Report* r, const struct SimSlot* s) {
   for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
     Protocol* p = NSProtocolFromString(kNames[i]);
     if (!p) {
-      NSLog(@"idroid-cellular: protocol %@: missing", kNames[i]);
+      cell_log("protocol %s: missing", kNames[i].UTF8String);
       continue;
     }
     unsigned int reqCount = 0;
     struct objc_method_description* reqs = protocol_copyMethodDescriptionList(p, YES, YES, &reqCount);
     free(reqs);
-    NSLog(@"idroid-cellular: protocol %@: present (%u required methods)", kNames[i], reqCount);
+    cell_log("protocol %s: present (%u required methods)", kNames[i].UTF8String, reqCount);
   }
 }
 
 - (BOOL)listener:(NSXPCListener*)listener shouldAcceptNewConnection:(NSXPCConnection*)conn {
   (void)listener;
-  NSLog(@"idroid-cellular: client connected (pid=%d)", conn.processIdentifier);
+  cell_log("coretelephony.xpc client connected (pid=%d)", conn.processIdentifier);
 
   Protocol* ifaceProto = NSProtocolFromString(@"CTXPCServiceInterface");
   if (ifaceProto) {
@@ -332,7 +370,7 @@ static id make_data_status(const struct Report* r, const struct SimSlot* s) {
     if (!strongSelf || !strongConn) return;
     dispatch_async(strongSelf->_queue, ^{
       [strongSelf->_clients removeObject:strongConn];
-      NSLog(@"idroid-cellular: client disconnected (pid=%d)", strongConn.processIdentifier);
+      cell_log("coretelephony.xpc client disconnected (pid=%d)", strongConn.processIdentifier);
     });
   };
   dispatch_async(_queue, ^{
@@ -350,7 +388,7 @@ static id make_data_status(const struct Report* r, const struct SimSlot* s) {
     if (completion) completion(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT userInfo:nil]);
     return;
   }
-  NSLog(@"idroid-cellular: getSubscriptionInfo (active=%u)", v.report.active_sim_count);
+  cell_log("getSubscriptionInfo (active=%u)", v.report.active_sim_count);
   if (completion) completion(make_subscription_info(&v.report), nil);
 }
 
@@ -360,7 +398,7 @@ static id make_data_status(const struct Report* r, const struct SimSlot* s) {
     if (completion) completion(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT userInfo:nil]);
     return;
   }
-  NSLog(@"idroid-cellular: getActiveContexts (active=%u)", v.report.active_sim_count);
+  cell_log("getActiveContexts (active=%u)", v.report.active_sim_count);
   if (completion) completion(make_active_contexts(&v.report), nil);
 }
 
@@ -454,7 +492,7 @@ static id make_data_status(const struct Report* r, const struct SimSlot* s) {
 }
 
 - (void)forwardInvocation:(NSInvocation*)inv {
-  NSLog(@"idroid-cellular: unhandled selector %@", NSStringFromSelector(inv.selector));
+  cell_log("unhandled coretelephony selector: %s", NSStringFromSelector(inv.selector).UTF8String);
   (void)unsupported_error(inv.selector);
 }
 
@@ -486,24 +524,63 @@ static void reader_loop(void) {
     pthread_mutex_unlock(&g_state_mu);
     if (!logged_first) {
       logged_first = YES;
-      NSLog(@"idroid-cellular: first report gen=%u active=%u flags=0x%x data=%d voice=%d",
-            v.generation, v.report.active_sim_count, v.report.flags,
-            v.report.default_data_slot, v.report.default_voice_slot);
+      cell_log("first report gen=%u active=%u flags=0x%x data=%d voice=%d",
+               v.generation, v.report.active_sim_count, v.report.flags,
+               v.report.default_data_slot, v.report.default_voice_slot);
       for (int i = 0; i < 2; i++) {
         if (!v.report.slots[i].present) continue;
-        NSLog(@"idroid-cellular: slot%d carrier='%@' state=%u bars=%u tech=%u dbm=%d roam=%u",
-              i, carrier_of(&v.report.slots[i]), v.report.slots[i].sim_state,
-              v.report.slots[i].signal_level, v.report.slots[i].network_tech,
-              v.report.slots[i].dbm, v.report.slots[i].roaming);
+        cell_log("slot%d carrier='%s' state=%u bars=%u tech=%u dbm=%d roam=%u",
+                 i, carrier_of(&v.report.slots[i]).UTF8String, v.report.slots[i].sim_state,
+                 v.report.slots[i].signal_level, v.report.slots[i].network_tech,
+                 v.report.slots[i].dbm, v.report.slots[i].roaming);
       }
     }
   }
 }
 
+static void start_raw_xpc_listener(void) {
+  dispatch_queue_t q = dispatch_queue_create("dev.idroid.cellular.rawxpc", DISPATCH_QUEUE_SERIAL);
+  xpc_connection_t listener = idroid_mach_listener(kRawXpcServiceName, q, XPC_CONNECTION_MACH_SERVICE_LISTENER);
+  if (!listener) {
+    cell_log("commcenter.xpc: listener creation failed");
+    return;
+  }
+  xpc_connection_set_event_handler(listener, ^(xpc_object_t event) {
+    if (xpc_get_type(event) != XPC_TYPE_CONNECTION) return;
+    xpc_connection_t peer = (xpc_connection_t)event;
+    pid_t pid = xpc_connection_get_pid(peer);
+    cell_log("commcenter.xpc client connected (pid=%d)", (int)pid);
+    xpc_connection_set_target_queue(peer, q);
+    xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
+      if (xpc_get_type(msg) != XPC_TYPE_DICTIONARY) return;
+      NSMutableString* keys = [NSMutableString string];
+      xpc_dictionary_apply(msg, ^bool(const char* key, xpc_object_t val) {
+        if (keys.length) [keys appendString:@","];
+        if (xpc_get_type(val) == XPC_TYPE_STRING) {
+          [keys appendFormat:@"%s=%s", key, xpc_string_get_string_ptr(val)];
+        } else {
+          [keys appendFormat:@"%s", key];
+        }
+        return true;
+      });
+      cell_log("commcenter.xpc req pid=%d keys=[%s]", (int)pid, keys.UTF8String);
+      xpc_object_t reply = xpc_dictionary_create_reply(msg);
+      if (reply) {
+        xpc_connection_send_message(peer, reply);
+      }
+    });
+    xpc_connection_resume(peer);
+  });
+  xpc_connection_resume(listener);
+  cell_log("listening on %s (raw xpc)", kRawXpcServiceName);
+}
+
 int main(void) {
   @autoreleasepool {
     signal(SIGPIPE, SIG_IGN);
-    NSLog(@"idroid-cellular: starting read-only compatibility service (%@)", kCellularServiceName);
+    unlink(kLogPath);
+    cell_log("starting read-only compatibility service (%s + %s)",
+             kCellularServiceName.UTF8String, kRawXpcServiceName);
 
     struct Value initial;
     if (read_cellular(&initial) && initial.generation > 0) {
@@ -511,11 +588,14 @@ int main(void) {
       g_state = initial;
       g_has_state = YES;
       pthread_mutex_unlock(&g_state_mu);
-      NSLog(@"idroid-cellular: loaded initial gen=%u active=%u",
-            initial.generation, initial.report.active_sim_count);
+      cell_log("loaded initial gen=%u active=%u flags=0x%x",
+               initial.generation, initial.report.active_sim_count, initial.report.flags);
+    } else {
+      cell_log("no initial net.idroid.cellular report yet (errno=%d)", errno);
     }
 
-    dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_NOW);
+    void* ct = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_NOW);
+    cell_log("dlopen CoreTelephony: %s", ct ? "ok" : (dlerror() ?: "failed"));
 
     IdroidCellularService* service = [[IdroidCellularService alloc] init];
     [service logRuntimeInterfaces];
@@ -524,13 +604,15 @@ int main(void) {
       reader_loop();
     });
 
+    start_raw_xpc_listener();
+
     // The SDK marks initWithMachServiceName: unavailable on iOS; daemons use it all the same.
     NSXPCListener* listener = ((NSXPCListener * (*)(id, SEL, NSString*))objc_msgSend)(
         [NSXPCListener alloc], NSSelectorFromString(@"initWithMachServiceName:"),
         kCellularServiceName);
     listener.delegate = service;
     [listener resume];
-    NSLog(@"idroid-cellular: listening on %@", kCellularServiceName);
+    cell_log("listening on %s (nsxpc)", kCellularServiceName.UTF8String);
     [[NSRunLoop mainRunLoop] run];
   }
   return 0;
