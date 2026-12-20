@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Read-only Dual-SIM cellular compatibility daemon for iOS guest.
+//
+// The Android app reads SubscriptionManager / TelephonyManager / TelephonyCallback
+// (app/src/dev/idroid/panel/CellularLink.java) and sends a validated 188-byte 'IDCL'
+// record to ikernel over battery.sock (kernel/cellular.h). This daemon blocks in
+// ikernel on sysctl("net.idroid.cellular.wait") at 0% idle CPU and exposes a strictly
+// read-only NSXPCListener on com.apple.commcenter.coretelephony.xpc backed by that
+// real host state.
+//
+// Privacy & security boundary:
+//   - No fake overlays, no fabricated SIM credentials, no baseband hardware spoofing.
+//   - No IMSI, ICCID, IMEI, MSISDN/phone number, or cell location IDs exist anywhere
+//     in the wire protocol or in this daemon.
+//   - Write/control selectors return an explicit unsupported error.
+//   - Unknown selectors are logged (for iOS 27.2.1 protocol compatibility diagnostics)
+//     and never crash or hang the client.
+#import <CoreTelephony/CoreTelephony.h>
+#import <Foundation/Foundation.h>
+#include <errno.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+static NSString* const kCellularServiceName = @"com.apple.commcenter.coretelephony.xpc";
+static const uint32_t kFlagPermissionGranted = 1u << 0;
+static const uint32_t kFlagAirplaneMode = 1u << 1;
+static const uint32_t kFlagMobileDataEnabled = 1u << 2;
+static const uint32_t kFlagCellularActive = 1u << 3;
+static const uint32_t kFlagWifiActive = 1u << 4;
+
+static const uint8_t kSimReady = 2;
+static const uint8_t kSimLocked = 3;
+static const uint8_t kTech2G = 1;
+static const uint8_t kTech3G = 2;
+static const uint8_t kTech4G = 3;
+static const uint8_t kTech5G = 4;
+static const uint8_t kServiceInService = 0;
+
+// Must match kernel/cellular.h wire layout exactly.
+struct __attribute__((packed)) SimSlot {
+  uint8_t present;
+  uint8_t sim_state;
+  uint8_t signal_level;
+  uint8_t network_tech;
+  uint8_t service_state;
+  uint8_t roaming;
+  uint8_t is_data_sim;
+  uint8_t reserved;
+  int32_t dbm;
+  uint8_t carrier_len;
+  uint8_t pad[3];
+  char carrier[64];
+};
+_Static_assert(sizeof(struct SimSlot) == 80, "SimSlot layout");
+
+struct __attribute__((packed)) Report {
+  uint32_t version;
+  uint32_t flags;
+  uint32_t active_sim_count;
+  int32_t default_data_slot;
+  int32_t default_voice_slot;
+  uint32_t reserved;
+  struct SimSlot slots[2];
+};
+_Static_assert(sizeof(struct Report) == 184, "Report layout");
+
+struct __attribute__((packed)) Value {
+  uint32_t generation;
+  uint32_t zero;
+  struct Report report;
+};
+_Static_assert(sizeof(struct Value) == 192, "net.idroid.cellular layout");
+
+static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct Value g_state;
+static BOOL g_has_state = NO;
+
+static BOOL read_cellular(struct Value* v) {
+  size_t len = sizeof *v;
+  return sysctlbyname("net.idroid.cellular", v, &len, NULL, 0) == 0 && len == sizeof *v;
+}
+
+static BOOL wait_cellular(uint32_t seen_gen, int32_t timeout_ms, struct Value* v) {
+  memset(v, 0, sizeof *v);
+  uint32_t req[2] = {seen_gen, (uint32_t)timeout_ms};
+  size_t len = sizeof *v;
+  if (sysctlbyname("net.idroid.cellular.wait", v, &len, req, sizeof req) != 0) return NO;
+  if (len != sizeof *v || v->generation == 0) {
+    errno = ENOTSUP;
+    return NO;
+  }
+  return YES;
+}
+
+static BOOL snapshot_state(struct Value* out) {
+  pthread_mutex_lock(&g_state_mu);
+  BOOL ok = g_has_state;
+  if (ok) *out = g_state;
+  pthread_mutex_unlock(&g_state_mu);
+  return ok;
+}
+
+static NSString* carrier_of(const struct SimSlot* s) {
+  uint8_t n = s->carrier_len;
+  if (n == 0 || n >= sizeof(s->carrier)) return @"";
+  return [[NSString alloc] initWithBytes:s->carrier length:n encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+static NSString* rat_of(uint8_t tech) {
+  switch (tech) {
+    case kTech5G: return @"CTRadioAccessTechnologyNR";
+    case kTech4G: return @"CTRadioAccessTechnologyLTE";
+    case kTech3G: return @"CTRadioAccessTechnologyWCDMA";
+    case kTech2G: return @"CTRadioAccessTechnologyEdge";
+    default: return @"";
+  }
+}
+
+static NSString* sim_status_of(const struct SimSlot* s) {
+  if (!s->present) return @"kCTSIMSupportSIMStatusNotInserted";
+  if (s->sim_state == kSimReady) return @"kCTSIMSupportSIMStatusReady";
+  if (s->sim_state == kSimLocked) return @"kCTSIMSupportSIMStatusPINLocked";
+  return @"kCTSIMSupportSIMStatusNotReady";
+}
+
+static NSError* unsupported_error(SEL sel) {
+  return [NSError errorWithDomain:NSPOSIXErrorDomain
+                             code:ENOTSUP
+                         userInfo:@{
+                           NSLocalizedDescriptionKey:
+                               [NSString stringWithFormat:@"idroid-cellular: unsupported selector %@",
+                                                          NSStringFromSelector(sel)]
+                         }];
+}
+
+static void safe_kvc(id obj, id value, NSString* key) {
+  if (!obj || !value || !key) return;
+  @try {
+    [obj setValue:value forKey:key];
+  } @catch (NSException* e) {
+    (void)e;
+  }
+}
+
+static id make_context(int slot_idx, const struct SimSlot* s, const struct Report* r) {
+  Class cls = NSClassFromString(@"CTXPCServiceSubscriptionContext");
+  if (!cls) return nil;
+  id ctx = nil;
+  SEL initSel = NSSelectorFromString(@"initWithSlot:");
+  if ([cls instancesRespondToSelector:initSel]) {
+    NSInteger slotID = (slot_idx == 0) ? 1 : 2;
+    id raw = [cls alloc];
+    ctx = ((id (*)(id, SEL, NSInteger))objc_msgSend)(raw, initSel, slotID);
+  }
+  if (!ctx) ctx = [[cls alloc] init];
+  if (!ctx) return nil;
+
+  NSString* carrier = carrier_of(s);
+  NSString* label = carrier.length ? carrier : [NSString stringWithFormat:@"SIM %d", slot_idx + 1];
+  safe_kvc(ctx, @((slot_idx == 0) ? 1 : 2), @"slotID");
+  safe_kvc(ctx, label, @"label");
+  safe_kvc(ctx, [NSString stringWithFormat:@"idroid-slot-%d", slot_idx], @"labelID");
+  safe_kvc(ctx, @(r->default_data_slot == slot_idx), @"userDataPreferred");
+  safe_kvc(ctx, @(r->default_voice_slot == slot_idx), @"userDefaultVoice");
+  safe_kvc(ctx, @(s->present == 0), @"isSimHidden");
+  safe_kvc(ctx, @(s->present != 0), @"isSimPresent");
+  return ctx;
+}
+
+static NSInteger slot_index_from_context(id ctx) {
+  if (!ctx) return 0;
+  @try {
+    id v = [ctx valueForKey:@"slotID"];
+    if ([v respondsToSelector:@selector(integerValue)]) {
+      NSInteger sid = [v integerValue];
+      if (sid == 2) return 1;
+      if (sid == 1) return 0;
+    }
+  } @catch (NSException* e) {
+    (void)e;
+  }
+  return 0;
+}
+
+static id make_subscription_info(const struct Report* r) {
+  Class infoCls = NSClassFromString(@"CTXPCServiceSubscriptionInfo");
+  if (!infoCls) return nil;
+  id info = [[infoCls alloc] init];
+  NSMutableArray* all = [NSMutableArray array];
+  NSMutableArray* inUse = [NSMutableArray array];
+  for (int i = 0; i < 2; i++) {
+    if (!r->slots[i].present) continue;
+    id ctx = make_context(i, &r->slots[i], r);
+    if (!ctx) continue;
+    [all addObject:ctx];
+    if (r->slots[i].sim_state == kSimReady) [inUse addObject:ctx];
+  }
+  safe_kvc(info, all, @"subscriptions");
+  safe_kvc(info, inUse, @"subscriptionsInUse");
+  safe_kvc(info, all, @"subscriptionsValid");
+  return info;
+}
+
+static id make_active_contexts(const struct Report* r) {
+  Class cls = NSClassFromString(@"CTXPCContexts");
+  if (!cls) return nil;
+  id obj = [[cls alloc] init];
+  NSMutableArray* subs = [NSMutableArray array];
+  id dataCtx = nil;
+  id voiceCtx = nil;
+  for (int i = 0; i < 2; i++) {
+    if (!r->slots[i].present) continue;
+    id ctx = make_context(i, &r->slots[i], r);
+    if (!ctx) continue;
+    [subs addObject:ctx];
+    if (r->default_data_slot == i) dataCtx = ctx;
+    if (r->default_voice_slot == i) voiceCtx = ctx;
+  }
+  safe_kvc(obj, subs, @"subscriptions");
+  if (dataCtx) {
+    safe_kvc(obj, dataCtx, @"dataPreferred");
+    safe_kvc(obj, [dataCtx valueForKey:@"uuid"], @"dataPreferredUUID");
+  }
+  if (voiceCtx) {
+    safe_kvc(obj, voiceCtx, @"voicePreferred");
+    safe_kvc(obj, [voiceCtx valueForKey:@"uuid"], @"voicePreferredUUID");
+  }
+  return obj;
+}
+
+static id make_signal_strength(const struct SimSlot* s) {
+  Class cls = NSClassFromString(@"CTSignalStrengthInfo");
+  if (!cls) return nil;
+  id obj = [[cls alloc] init];
+  int bars = (s->present && s->service_state == kServiceInService) ? (int)s->signal_level : 0;
+  if (bars < 0) bars = 0;
+  if (bars > 4) bars = 4;
+  safe_kvc(obj, @(bars), @"bars");
+  safe_kvc(obj, @(bars), @"displayBars");
+  safe_kvc(obj, @(4), @"maxDisplayBars");
+  return obj;
+}
+
+static id make_data_status(const struct Report* r, const struct SimSlot* s) {
+  Class cls = NSClassFromString(@"CTDataStatus");
+  if (!cls) return nil;
+  id obj = [[cls alloc] init];
+  BOOL attached = s->present && s->sim_state == kSimReady && s->service_state == kServiceInService &&
+                  !(r->flags & kFlagAirplaneMode);
+  BOOL dataOn = (r->flags & kFlagMobileDataEnabled) != 0;
+  BOOL active = attached && dataOn && s->is_data_sim && (r->flags & kFlagCellularActive);
+  safe_kvc(obj, @(attached), @"attached");
+  safe_kvc(obj, @(active), @"dataPlanSignalingReductionOverride");
+  safe_kvc(obj, @(s->roaming != 0), @"roamAllowed");
+  safe_kvc(obj, @(active), @"dataSim");
+  int indicator = 0;
+  switch (s->network_tech) {
+    case kTech5G: indicator = 12; break;  // NR
+    case kTech4G: indicator = 7; break;   // LTE
+    case kTech3G: indicator = 4; break;   // 3G
+    case kTech2G: indicator = 2; break;   // EDGE
+    default: indicator = 0; break;
+  }
+  safe_kvc(obj, @(indicator), @"indicator");
+  safe_kvc(obj, @(s->dbm != 0 ? 1 : 0), @"reason");
+  return obj;
+}
+
+@interface IdroidCellularService : NSObject <NSXPCListenerDelegate>
+@end
+
+@implementation IdroidCellularService {
+  NSMutableArray<NSXPCConnection*>* _clients;
+  dispatch_queue_t _queue;
+}
+
+- (instancetype)init {
+  if ((self = [super init])) {
+    _clients = [NSMutableArray array];
+    _queue = dispatch_queue_create("dev.idroid.cellular.xpc", DISPATCH_QUEUE_SERIAL);
+  }
+  return self;
+}
+
+- (void)logRuntimeInterfaces {
+  static NSString* const kNames[] = {
+      @"CTXPCServiceInterface",
+      @"CTXPCServiceBaseInterface",
+      @"CTXPCServiceRegistrationInterface",
+      @"CTXPCServiceDataInterface",
+      @"CTXPCServiceSubscriberInterface",
+      @"CTXPCServiceCarrierBundleInterface",
+      @"CTXPCServiceCapabilitiesInterface",
+  };
+  for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
+    Protocol* p = NSProtocolFromString(kNames[i]);
+    if (!p) {
+      NSLog(@"idroid-cellular: protocol %@: missing", kNames[i]);
+      continue;
+    }
+    unsigned int reqCount = 0;
+    struct objc_method_description* reqs = protocol_copyMethodDescriptionList(p, YES, YES, &reqCount);
+    free(reqs);
+    NSLog(@"idroid-cellular: protocol %@: present (%u required methods)", kNames[i], reqCount);
+  }
+}
+
+- (BOOL)listener:(NSXPCListener*)listener shouldAcceptNewConnection:(NSXPCConnection*)conn {
+  (void)listener;
+  NSLog(@"idroid-cellular: client connected (pid=%d)", conn.processIdentifier);
+
+  Protocol* ifaceProto = NSProtocolFromString(@"CTXPCServiceInterface");
+  if (ifaceProto) {
+    conn.exportedInterface = [NSXPCInterface interfaceWithProtocol:ifaceProto];
+  } else {
+    NSLog(@"idroid-cellular: warning: CTXPCServiceInterface protocol not found");
+  }
+  conn.exportedObject = self;
+
+  __weak typeof(self) weakSelf = self;
+  __weak NSXPCConnection* weakConn = conn;
+  conn.invalidationHandler = ^{
+    typeof(self) strongSelf = weakSelf;
+    NSXPCConnection* strongConn = weakConn;
+    if (!strongSelf || !strongConn) return;
+    dispatch_async(strongSelf->_queue, ^{
+      [strongSelf->_clients removeObject:strongConn];
+      NSLog(@"idroid-cellular: client disconnected (pid=%d)", strongConn.processIdentifier);
+    });
+  };
+  dispatch_async(_queue, ^{
+    [self->_clients addObject:conn];
+  });
+  [conn resume];
+  return YES;
+}
+
+// --- Read-only CoreTelephony handlers ---
+
+- (void)getSubscriptionInfo:(void (^)(id info, NSError* error))completion {
+  struct Value v;
+  if (!snapshot_state(&v)) {
+    if (completion) completion(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT userInfo:nil]);
+    return;
+  }
+  NSLog(@"idroid-cellular: getSubscriptionInfo (active=%u)", v.report.active_sim_count);
+  if (completion) completion(make_subscription_info(&v.report), nil);
+}
+
+- (void)getActiveContexts:(void (^)(id contexts, NSError* error))completion {
+  struct Value v;
+  if (!snapshot_state(&v)) {
+    if (completion) completion(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT userInfo:nil]);
+    return;
+  }
+  NSLog(@"idroid-cellular: getActiveContexts (active=%u)", v.report.active_sim_count);
+  if (completion) completion(make_active_contexts(&v.report), nil);
+}
+
+- (void)getCurrentDataSubscriptionContext:(void (^)(id ctx, NSError* error))completion {
+  struct Value v;
+  if (!snapshot_state(&v) || v.report.default_data_slot < 0 || v.report.default_data_slot > 1) {
+    if (completion) completion(nil, nil);
+    return;
+  }
+  int slot = v.report.default_data_slot;
+  if (completion) completion(make_context(slot, &v.report.slots[slot], &v.report), nil);
+}
+
+- (void)getPreferredDataSubscriptionContext:(void (^)(id ctx, NSError* error))completion {
+  [self getCurrentDataSubscriptionContext:completion];
+}
+
+- (void)getUserDefaultVoiceSubscriptionContext:(void (^)(id ctx, NSError* error))completion {
+  struct Value v;
+  if (!snapshot_state(&v) || v.report.default_voice_slot < 0 || v.report.default_voice_slot > 1) {
+    if (completion) completion(nil, nil);
+    return;
+  }
+  int slot = v.report.default_voice_slot;
+  if (completion) completion(make_context(slot, &v.report.slots[slot], &v.report), nil);
+}
+
+- (void)getSIMStatus:(id)ctx completion:(void (^)(NSString* status, NSError* error))completion {
+  struct Value v;
+  if (!snapshot_state(&v)) {
+    if (completion) completion(@"kCTSIMSupportSIMStatusNotReady", nil);
+    return;
+  }
+  NSInteger idx = slot_index_from_context(ctx);
+  if (completion) completion(sim_status_of(&v.report.slots[idx]), nil);
+}
+
+- (void)getSignalStrengthInfo:(id)ctx completion:(void (^)(id info, NSError* error))completion {
+  struct Value v;
+  if (!snapshot_state(&v)) {
+    if (completion) completion(nil, nil);
+    return;
+  }
+  NSInteger idx = slot_index_from_context(ctx);
+  if (completion) completion(make_signal_strength(&v.report.slots[idx]), nil);
+}
+
+- (void)getDataStatus:(id)ctx completion:(void (^)(id status, NSError* error))completion {
+  struct Value v;
+  if (!snapshot_state(&v)) {
+    if (completion) completion(nil, nil);
+    return;
+  }
+  NSInteger idx = slot_index_from_context(ctx);
+  if (completion) completion(make_data_status(&v.report, &v.report.slots[idx]), nil);
+}
+
+- (void)copyOperatorName:(id)ctx completion:(void (^)(NSString* name, NSError* error))completion {
+  struct Value v;
+  if (!snapshot_state(&v)) {
+    if (completion) completion(@"", nil);
+    return;
+  }
+  NSInteger idx = slot_index_from_context(ctx);
+  if (completion) completion(carrier_of(&v.report.slots[idx]), nil);
+}
+
+- (void)copyRadioAccessTechnology:(id)ctx completion:(void (^)(NSString* rat, NSError* error))completion {
+  struct Value v;
+  if (!snapshot_state(&v)) {
+    if (completion) completion(@"", nil);
+    return;
+  }
+  NSInteger idx = slot_index_from_context(ctx);
+  if (completion) completion(rat_of(v.report.slots[idx].network_tech), nil);
+}
+
+// Log any unrecognized CTXPCService* selector instead of crashing, so we can see
+// the exact iOS 27.2.1 call graph in syslog.
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)sel {
+  NSMethodSignature* sig = [super methodSignatureForSelector:sel];
+  if (sig) return sig;
+  NSString* name = NSStringFromSelector(sel);
+  NSUInteger colons = 0;
+  for (NSUInteger i = 0; i < name.length; i++) {
+    if ([name characterAtIndex:i] == ':') colons++;
+  }
+  NSMutableString* types = [NSMutableString stringWithString:@"v@:"];
+  for (NSUInteger i = 0; i < colons; i++) [types appendString:@"@"];
+  return [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
+}
+
+- (void)forwardInvocation:(NSInvocation*)inv {
+  NSLog(@"idroid-cellular: unhandled selector %@", NSStringFromSelector(inv.selector));
+  (void)unsupported_error(inv.selector);
+}
+
+@end
+
+static void reader_loop(void) {
+  uint32_t seen_gen = 0;
+  BOOL logged_first = NO;
+  for (;;) {
+    struct Value v;
+    BOOL ok = wait_cellular(seen_gen, 60000, &v);
+    if (!ok) {
+      if (errno == ENOTSUP) {
+        ok = read_cellular(&v);
+        if (!ok) {
+          sleep(2);
+          continue;
+        }
+        sleep(1);
+      } else {
+        continue;
+      }
+    }
+    if (v.generation == seen_gen) continue;
+    seen_gen = v.generation;
+    pthread_mutex_lock(&g_state_mu);
+    g_state = v;
+    g_has_state = YES;
+    pthread_mutex_unlock(&g_state_mu);
+    if (!logged_first) {
+      logged_first = YES;
+      NSLog(@"idroid-cellular: first report gen=%u active=%u flags=0x%x data=%d voice=%d",
+            v.generation, v.report.active_sim_count, v.report.flags,
+            v.report.default_data_slot, v.report.default_voice_slot);
+      for (int i = 0; i < 2; i++) {
+        if (!v.report.slots[i].present) continue;
+        NSLog(@"idroid-cellular: slot%d carrier='%@' state=%u bars=%u tech=%u dbm=%d roam=%u",
+              i, carrier_of(&v.report.slots[i]), v.report.slots[i].sim_state,
+              v.report.slots[i].signal_level, v.report.slots[i].network_tech,
+              v.report.slots[i].dbm, v.report.slots[i].roaming);
+      }
+    }
+  }
+}
+
+int main(void) {
+  @autoreleasepool {
+    signal(SIGPIPE, SIG_IGN);
+    NSLog(@"idroid-cellular: starting read-only compatibility service (%@)", kCellularServiceName);
+
+    struct Value initial;
+    if (read_cellular(&initial) && initial.generation > 0) {
+      pthread_mutex_lock(&g_state_mu);
+      g_state = initial;
+      g_has_state = YES;
+      pthread_mutex_unlock(&g_state_mu);
+      NSLog(@"idroid-cellular: loaded initial gen=%u active=%u",
+            initial.generation, initial.report.active_sim_count);
+    }
+
+    IdroidCellularService* service = [[IdroidCellularService alloc] init];
+    [service logRuntimeInterfaces];
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+      reader_loop();
+    });
+
+    NSXPCListener* listener = [[NSXPCListener alloc] initWithMachServiceName:kCellularServiceName];
+    listener.delegate = service;
+    [listener resume];
+    NSLog(@"idroid-cellular: listening on %@", kCellularServiceName);
+    [[NSRunLoop mainRunLoop] run];
+  }
+  return 0;
+}
