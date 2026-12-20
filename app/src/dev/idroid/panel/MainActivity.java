@@ -362,8 +362,15 @@ public final class MainActivity extends Activity {
         }
         link = new PanelLink(panel, this, gamepad);
         panel.setLink(link);
-        if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
-        else if (device == Device.MAC) LocationLink.askWifi(this);  // real SSID in macOS Wi-Fi
+        if (device.ios()) {
+            boolean locDone = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    || getSharedPreferences("panel", MODE_PRIVATE).getBoolean("location-asked", false);
+            LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
+            if (device == Device.PHONE && locDone) {
+                CellularLink.ask(this);  // optional read-only Dual-SIM signal state (asked once)
+            }
+        } else if (device == Device.MAC) LocationLink.askWifi(this);  // real SSID in macOS Wi-Fi
         if (device.ios()) {
             homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)), () -> {
                 if (orientationLock != null) orientationLock.onHomeReady();
@@ -1131,7 +1138,7 @@ public final class MainActivity extends Activity {
         if (Device.current(this) == Device.PHONE) motionLink = MotionLink.start(this);
         if (Device.current(this).ios()) {
             LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
-            CellularLink.onPermissionChanged(this);
+            if (Device.current(this) == Device.PHONE) CellularLink.onPermissionChanged(this);
         }
         // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
         if (Device.current(this).ios()) SendToAndroid.start(this);
@@ -1257,12 +1264,14 @@ public final class MainActivity extends Activity {
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
         else if (request == LocationLink.REQUEST) {
-            if (Device.current(this).ios())
+            if (Device.current(this).ios()) {
                 LocationLink.start(this);
-            else if (Device.current(this) == Device.MAC)
+                if (Device.current(this) == Device.PHONE) CellularLink.ask(this);
+            } else if (Device.current(this) == Device.MAC)
                 WifiLink.refresh();
-        } else if (request == CellularLink.REQUEST)
-            CellularLink.onPermissionChanged(this);
+        } else if (request == CellularLink.REQUEST) {
+            if (Device.current(this) == Device.PHONE) CellularLink.onPermissionChanged(this);
+        }
         else if (request == BluetoothPower.PERMISSION)
             bluetooth.permissionResult(results.length > 0);
         else if (request == BluetoothPairing.PERMISSION)
