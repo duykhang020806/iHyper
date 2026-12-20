@@ -112,8 +112,21 @@ static BOOL is_inside_cc_header(id view) {
           strstr(winName, "CCUI") != NULL);
 }
 
+static BOOL is_control_center_visible(void) {
+  Class ccCls = objc_lookUpClass("SBControlCenterController");
+  if (!ccCls) return NO;
+  SEL selShared = sel_registerName("sharedInstanceIfExists");
+  if (![ccCls respondsToSelector:selShared]) return NO;
+  id cc = ((id (*)(id, SEL))objc_msgSend)(ccCls, selShared);
+  if (!cc) return NO;
+  SEL selVisible = sel_registerName("isVisible");
+  if (![cc respondsToSelector:selVisible]) return NO;
+  return ((BOOL (*)(id, SEL))objc_msgSend)(cc, selVisible);
+}
+
 static BOOL should_hide_cc_status_bar(id view) {
-  return is_dual_sim_active() && is_inside_cc_header(view);
+  return is_dual_sim_active() && is_control_center_visible() &&
+         is_inside_cc_header(view);
 }
 
 static void apply_cc_status_bar_hidden(id view, BOOL hidden) {
