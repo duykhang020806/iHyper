@@ -811,99 +811,23 @@ static NSMethodSignature* protocol_signature_for_selector(SEL sel) {
   return [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
 }
 
-// Apple Block ABI layout (clang Block-ABI-Apple.txt) used strictly for
-// arguments confirmed to be blocks ("@?") by the real protocol signature.
-struct idroid_block_descriptor_1 {
-  unsigned long int reserved;
-  unsigned long int size;
-};
-struct idroid_block_descriptor_2 {
-  void (*copy_helper)(void* dst, void* src);
-  void (*dispose_helper)(void* src);
-};
-struct idroid_block_layout {
-  void* isa;
-  volatile int32_t flags;
-  int32_t reserved;
-  void (*invoke)(void*, ...);
-  struct idroid_block_descriptor_1* descriptor;
-};
-
-static const char* idroid_block_signature(id block) {
-  if (!block) return NULL;
-  struct idroid_block_layout* b = (__bridge struct idroid_block_layout*)block;
-  if (!(b->flags & (1 << 30))) return NULL;  // BLOCK_HAS_SIGNATURE
-  uintptr_t ptr = (uintptr_t)b->descriptor + sizeof(struct idroid_block_descriptor_1);
-  if (b->flags & (1 << 25)) ptr += sizeof(struct idroid_block_descriptor_2);  // BLOCK_HAS_COPY_DISPOSE
-  return *(const char**)ptr;
-}
-
 - (void)forwardInvocation:(NSInvocation*)inv {
-  NSError* err = unsupported_error(inv.selector);
+  (void)unsupported_error(inv.selector);
   NSMethodSignature* protoSig = protocol_signature_for_selector(inv.selector);
-  BOOL replied = NO;
   if (protoSig && protoSig.numberOfArguments >= 3) {
     NSUInteger lastIdx = protoSig.numberOfArguments - 1;
     const char* lastType = [protoSig getArgumentTypeAtIndex:lastIdx];
-    // Only treat the last argument as a reply block when the verified protocol
-    // signature explicitly encodes it as a block ("@?").
-    if (lastType && lastType[0] == '@' && lastType[1] == '?') {
-      __unsafe_unretained id maybeBlock = nil;
-      [inv getArgument:&maybeBlock atIndex:(NSInteger)lastIdx];
-      const char* blockSig = maybeBlock ? idroid_block_signature(maybeBlock) : NULL;
-      if (blockSig) {
-        @try {
-          NSMethodSignature* bsig = [NSMethodSignature signatureWithObjCTypes:blockSig];
-          if (bsig && bsig.methodReturnType && bsig.methodReturnType[0] == 'v') {
-            NSUInteger bargs = bsig.numberOfArguments;
-            const char* errType = bargs >= 2 ? [bsig getArgumentTypeAtIndex:bargs - 1] : NULL;
-            // Verify final reply parameter is an object (NSError*) before passing err.
-            if (errType && errType[0] == '@' && errType[1] != '?') {
-              if (bargs == 2) {
-                ((void (^)(NSError*))maybeBlock)(err);
-                replied = YES;
-              } else if (bargs == 3) {
-                const char* t1 = [bsig getArgumentTypeAtIndex:1];
-                if (t1 && (t1[0] == 'B' || t1[0] == 'c')) {
-                  ((void (^)(BOOL, NSError*))maybeBlock)(NO, err);
-                  replied = YES;
-                } else if (t1 && t1[0] == '@' && t1[1] != '?') {
-                  ((void (^)(id, NSError*))maybeBlock)(nil, err);
-                  replied = YES;
-                } else if (t1 && (t1[0] == 'q' || t1[0] == 'i' || t1[0] == 'Q' || t1[0] == 'I')) {
-                  ((void (^)(NSInteger, NSError*))maybeBlock)(0, err);
-                  replied = YES;
-                }
-              } else if (bargs == 4) {
-                const char* t1 = [bsig getArgumentTypeAtIndex:1];
-                const char* t2 = [bsig getArgumentTypeAtIndex:2];
-                if (t1 && t2 && (t1[0] == 'B' || t1[0] == 'c') &&
-                    t2[0] == '@' && t2[1] != '?') {
-                  ((void (^)(BOOL, id, NSError*))maybeBlock)(NO, nil, err);
-                  replied = YES;
-                } else if (t1 && t2 && t1[0] == '@' && t1[1] != '?' &&
-                           t2[0] == '@' && t2[1] != '?') {
-                  ((void (^)(id, id, NSError*))maybeBlock)(nil, nil, err);
-                  replied = YES;
-                }
-              }
-            }
-          }
-        } @catch (NSException* e) {
-          (void)e;
-        }
-      }
-    } else {
-      // Verified one-way selector (no reply block).
+    // Verified one-way selector (no reply block).
+    if (!(lastType && lastType[0] == '@' && lastType[1] == '?')) {
       return;
     }
   }
-  if (!replied) {
-    // Unknown selector or unsupported reply block shape: always close the
-    // connection so callers never hang regardless of selector spelling.
-    NSXPCConnection* conn = [NSXPCConnection currentConnection];
-    if (conn) [conn invalidate];
-  }
+  // Never guess whether an object argument is NSError* vs a result object
+  // (e.g. NSString*). Invalidate the connection so callers without an explicit
+  // typed rejection handler fail immediately instead of receiving a wrong type
+  // or blocking forever.
+  NSXPCConnection* conn = [NSXPCConnection currentConnection];
+  if (conn) [conn invalidate];
 }
 
 @end

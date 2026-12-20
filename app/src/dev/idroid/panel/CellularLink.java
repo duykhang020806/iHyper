@@ -126,8 +126,13 @@ final class CellularLink {
         }
     }
 
+    private static boolean supported(Context c) {
+        return Device.current(c) == Device.PHONE
+                && c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY);
+    }
+
     static synchronized void start(Context c) {
-        if (Device.current(c) != Device.PHONE) {
+        if (!supported(c)) {
             stop();
             return;
         }
@@ -141,8 +146,7 @@ final class CellularLink {
 
     /** Asks once for optional READ_PHONE_STATE on telephony-capable iPhones; denial is remembered cleanly. */
     static void ask(android.app.Activity a) {
-        if (Device.current(a) != Device.PHONE) return;
-        if (!a.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) return;
+        if (!supported(a)) return;
         if (hasReadPhoneState(a)) return;
         android.content.SharedPreferences prefs = a.getSharedPreferences("panel", Context.MODE_PRIVATE);
         if (prefs.getBoolean(ASKED, false)) return;
@@ -150,18 +154,17 @@ final class CellularLink {
         a.requestPermissions(new String[] {Manifest.permission.READ_PHONE_STATE}, REQUEST);
     }
 
-    /** Re-checks permission, airplane mode, mobile data, and active subscriptions. */
+    /** Refreshes an already-active session after permission changes; never restarts a stopped guest. */
     static void onPermissionChanged(Context c) {
-        if (Device.current(c) != Device.PHONE) {
+        if (!supported(c)) {
             stop();
             return;
         }
         CellularLink link;
         synchronized (CellularLink.class) {
-            if (instance == null) instance = new CellularLink(c.getApplicationContext());
             link = instance;
         }
-        link.begin();
+        if (link == null) return;
         final int gen;
         synchronized (link.lock) {
             if (!link.started) return;
