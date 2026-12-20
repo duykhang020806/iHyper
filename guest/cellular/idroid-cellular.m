@@ -23,6 +23,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -436,6 +437,15 @@ static Protocol* find_delegate_protocol(void) {
     });
   };
   dispatch_async(_queue, ^{
+    static uint64_t s_accepts = 0;
+    s_accepts++;
+    if (s_accepts <= 10 || (s_accepts % 100) == 0) {
+      FILE* f = fopen("/var/tmp/idroid-cellular-diag.log", "a");
+      if (f) {
+        fprintf(f, "ACCEPT count=%llu pid=%d\n", (unsigned long long)s_accepts, conn.processIdentifier);
+        fclose(f);
+      }
+    }
     [self->_clients addObject:conn];
   });
   [conn resume];
@@ -814,6 +824,35 @@ static NSMethodSignature* protocol_signature_for_selector(SEL sel) {
 - (void)forwardInvocation:(NSInvocation*)inv {
   (void)unsupported_error(inv.selector);
   NSMethodSignature* protoSig = protocol_signature_for_selector(inv.selector);
+  NSXPCConnection* conn = [NSXPCConnection currentConnection];
+  {
+    static pthread_mutex_t s_diag_mu = PTHREAD_MUTEX_INITIALIZER;
+    static NSMutableDictionary<NSString*, NSNumber*>* s_hits;
+    NSString* selName = NSStringFromSelector(inv.selector);
+    pthread_mutex_lock(&s_diag_mu);
+    if (!s_hits) s_hits = [NSMutableDictionary dictionary];
+    NSUInteger n = [s_hits[selName] unsignedIntegerValue] + 1;
+    s_hits[selName] = @(n);
+    if (n <= 3 || (n % 100) == 0) {
+      BOOL hasBlock = NO;
+      const char* lastType = "";
+      if (protoSig && protoSig.numberOfArguments >= 3) {
+        const char* lt = [protoSig getArgumentTypeAtIndex:protoSig.numberOfArguments - 1];
+        if (lt) {
+          lastType = lt;
+          hasBlock = (lt[0] == '@' && lt[1] == '?');
+        }
+      }
+      FILE* f = fopen("/var/tmp/idroid-cellular-diag.log", "a");
+      if (f) {
+        fprintf(f, "MISS sel=%s hits=%lu pid=%d proto=%d hasBlock=%d last=%s\n",
+                selName.UTF8String, (unsigned long)n, conn ? conn.processIdentifier : -1,
+                protoSig ? 1 : 0, hasBlock ? 1 : 0, lastType);
+        fclose(f);
+      }
+    }
+    pthread_mutex_unlock(&s_diag_mu);
+  }
   if (protoSig && protoSig.numberOfArguments >= 3) {
     NSUInteger lastIdx = protoSig.numberOfArguments - 1;
     const char* lastType = [protoSig getArgumentTypeAtIndex:lastIdx];
@@ -826,7 +865,6 @@ static NSMethodSignature* protocol_signature_for_selector(SEL sel) {
   // (e.g. NSString*). Invalidate the connection so callers without an explicit
   // typed rejection handler fail immediately instead of receiving a wrong type
   // or blocking forever.
-  NSXPCConnection* conn = [NSXPCConnection currentConnection];
   if (conn) [conn invalidate];
 }
 
