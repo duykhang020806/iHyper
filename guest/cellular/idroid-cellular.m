@@ -371,8 +371,9 @@ static void log_mg_capabilities(void) {
     cell_log("MG: MGCopyAnswer missing");
     return;
   }
+  // Only query static capability keys (never query "sim" which asks CommCenter itself).
   static const char* const kKeys[] = {
-      "cellular-data", "telephony", "sim", "dual-sim", "has-baseband",
+      "cellular-data", "telephony", "dual-sim", "has-baseband",
   };
   for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); i++) {
     CFStringRef k = CFStringCreateWithCString(NULL, kKeys[i], kCFStringEncodingUTF8);
@@ -875,7 +876,6 @@ int main(void) {
     log_class_layout("CTXPCGetDefaultVoiceResponse");
     log_class_layout("CTXPCServiceSubscriptionContext");
     log_class_layout("CTXPCServiceSubscriptionInfo");
-    log_mg_capabilities();
     log_matching_ct_classes();
     log_request_methods("CTXPCSimStatusRequest");
     log_request_methods("CTXPCShortLabelRequest");
@@ -893,6 +893,10 @@ int main(void) {
     listener.delegate = service;
     [listener resume];
     cell_log("listening on %s (nsxpc)", kCellularServiceName.UTF8String);
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+      log_mg_capabilities();
+    });
     [[NSRunLoop mainRunLoop] run];
   }
   return 0;
