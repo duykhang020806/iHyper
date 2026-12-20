@@ -196,8 +196,8 @@ static void apply_scroll_edge_fade_mask(id targetView, id statusBarView) {
   }
 
   CGFloat h = tBounds.size.height;
-  CGFloat fadeBand = (h * 0.015 > 8.0) ? (h * 0.015) : 8.0;
-  CGFloat startLoc = (clipTop - fadeBand * 0.25) / h;
+  CGFloat fadeBand = (h * 0.015 > 10.0) ? (h * 0.015) : 10.0;
+  CGFloat startLoc = clipTop / h;
   CGFloat endLoc = (clipTop + fadeBand) / h;
   if (startLoc < 0.0) startLoc = 0.0;
   if (endLoc > 1.0) endLoc = 1.0;
@@ -209,6 +209,25 @@ static void apply_scroll_edge_fade_mask(id targetView, id statusBarView) {
   ((void (*)(id, SEL, id))objc_msgSend)(mask, sel_registerName("setLocations:"),
                                         locs);
   g_last_masked_view = targetView;
+}
+
+static BOOL is_control_center_visible(void) {
+  Class ccCls = objc_lookUpClass("SBControlCenterController");
+  if (!ccCls) return NO;
+  SEL selShared = sel_registerName("sharedInstanceIfExists");
+  if (![ccCls respondsToSelector:selShared]) return NO;
+  id cc = ((id (*)(id, SEL))objc_msgSend)(ccCls, selShared);
+  if (!cc) return NO;
+  static const char* kSels[] = {"isPresentedOrTransitioning", "isPresented",
+                                "isVisible", "isPresenting"};
+  for (size_t i = 0; i < sizeof(kSels) / sizeof(kSels[0]); ++i) {
+    SEL s = sel_registerName(kSels[i]);
+    if ([cc respondsToSelector:s] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(cc, s)) {
+      return YES;
+    }
+  }
+  return NO;
 }
 
 static id find_scroll_content_root_for_header(id pocketView, id statusBarView) {
@@ -228,21 +247,33 @@ static id find_scroll_content_root_for_header(id pocketView, id statusBarView) {
   id overlay = ((id (*)(id, SEL))objc_msgSend)(pocketView, selSuperview);
   if (!overlay || ![overlay respondsToSelector:selSubviews]) return nil;
 
-  // Find the sibling branch under overlay that holds the CC UIScrollView
-  // without containing CCUIHeaderPocketView.
-  for (int depth = 0; overlay && depth < 6; ++depth) {
+  for (int depth = 0; overlay && depth < 10; ++depth) {
+    CGRect oBounds = view_bounds(overlay);
     NSArray* subs = ((id (*)(id, SEL))objc_msgSend)(overlay, selSubviews);
     if ([subs isKindOfClass:[NSArray class]]) {
       for (id sub in subs) {
         if (sub == pocketView || is_descendant(pocketView, sub)) continue;
-        // Quick BFS for a UIScrollView inside this sibling subtree.
+        CGRect sBounds = view_bounds(sub);
+        // Must be a full-width/full-height CC content container (not a small
+        // button/rail or a tiny decorative view).
+        if (oBounds.size.width > 1.0 &&
+            sBounds.size.width < oBounds.size.width * 0.5)
+          continue;
+        if (oBounds.size.height > 1.0 &&
+            sBounds.size.height < oBounds.size.height * 0.5)
+          continue;
+        // BFS for a UIScrollView inside this sibling subtree.
         NSMutableArray* queue = [NSMutableArray arrayWithObject:sub];
         BOOL hasScroll = NO;
-        for (NSUInteger qi = 0; qi < queue.count && qi < 64; ++qi) {
+        for (NSUInteger qi = 0; qi < queue.count && qi < 2048; ++qi) {
           id cur = queue[qi];
           if (is_subclass_of(object_getClass(cur), scrollCls)) {
-            hasScroll = YES;
-            break;
+            CGRect scBounds = view_bounds(cur);
+            if (oBounds.size.width <= 1.0 ||
+                scBounds.size.width >= oBounds.size.width * 0.5) {
+              hasScroll = YES;
+              break;
+            }
           }
           if ([cur respondsToSelector:selSubviews]) {
             NSArray* children =
@@ -265,11 +296,13 @@ static void update_cc_scroll_edge_mask(id statusBarView) {
   id pocket = find_header_pocket_ancestor(statusBarView);
   if (!pocket) return;
 
-  BOOL isExpanded = NO;
-  SEL selLeading = sel_registerName("leadingState");
-  if ([statusBarView respondsToSelector:selLeading]) {
-    long state = ((long (*)(id, SEL))objc_msgSend)(statusBarView, selLeading);
-    isExpanded = (state != 0);
+  BOOL isExpanded = is_control_center_visible();
+  if (!isExpanded) {
+    SEL selLeading = sel_registerName("leadingState");
+    if ([statusBarView respondsToSelector:selLeading]) {
+      long state = ((long (*)(id, SEL))objc_msgSend)(statusBarView, selLeading);
+      isExpanded = (state != 0);
+    }
   }
 
   if (!isExpanded) {
