@@ -463,12 +463,13 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
   id obj = [[cls alloc] init];
   BOOL airplane = (r->flags & kFlagAirplaneMode) != 0;
   BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
-  NSString* status = !inService ? @"kCTRegistrationDisplayStatusUnknown"
-                     : s->roaming ? @"kCTRegistrationDisplayStatusRoaming"
-                     : @"kCTRegistrationDisplayStatusHome";
+  NSString* status = !inService ? @"kCTRegistrationStatusNotRegistered"
+                     : s->roaming ? @"kCTRegistrationStatusRegisteredRoaming"
+                     : @"kCTRegistrationStatusRegisteredHome";
   safe_kvc(obj, status, @"registrationDisplayStatus");
   safe_kvc(obj, @(s->present && s->sim_state == kSimReady), @"isRegistrationForcedHome");
-  safe_kvc(obj, @(inService && s->service_state == kServiceInService), @"isInHomeCountry");
+  safe_kvc(obj, @(inService && !s->roaming), @"isInHomeCountry");
+  safe_kvc(obj, @(NO), @"isSatelliteSystem");
   return obj;
 }
 
@@ -686,6 +687,22 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
       id ds = make_display_status(slot, &v.report);
       if (ds && [proxy respondsToSelector:s])
         ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, ds);
+    }
+    if ([sels containsObject:@"dataStatus:dataStatusInfo:"]) {
+      SEL s = NSSelectorFromString(@"dataStatus:dataStatusInfo:");
+      id ds = make_data_status(&v.report, slot);
+      if (ds && [proxy respondsToSelector:s])
+        ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, ds);
+    }
+    if ([sels containsObject:@"currentDataSimChanged:"] && v.report.default_data_slot == i) {
+      SEL s = NSSelectorFromString(@"currentDataSimChanged:");
+      if ([proxy respondsToSelector:s])
+        ((void (*)(id, SEL, id))objc_msgSend)(proxy, s, ctx);
+    }
+    if ([sels containsObject:@"preferredDataSimChanged:"] && v.report.default_data_slot == i) {
+      SEL s = NSSelectorFromString(@"preferredDataSimChanged:");
+      if ([proxy respondsToSelector:s])
+        ((void (*)(id, SEL, id))objc_msgSend)(proxy, s, ctx);
     }
   }
   cell_log("pushed initial state to pid=%d (%lu sels)", conn.processIdentifier,
