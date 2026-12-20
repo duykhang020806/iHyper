@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <ctime>
 #include <new>
 
 #include "log.h"
@@ -11,6 +12,12 @@
 
 namespace idroid::cellular {
 namespace {
+
+int64_t boottime_ns() {
+  timespec ts{};
+  clock_gettime(CLOCK_BOOTTIME, &ts);
+  return int64_t{ts.tv_sec} * 1000000000LL + ts.tv_nsec;
+}
 
 struct Shared {
   shm::Lock lock;
@@ -88,20 +95,26 @@ bool wait_for_change(uint32_t seen_generation, int32_t timeout_ms, Report* out,
   if (!g_shared || !out) return false;
   if (timeout_ms < 0) timeout_ms = 0;
   if (timeout_ms > 60000) timeout_ms = 60000;
-  {
-    shm::Hold hold(g_shared->lock);
-    const uint32_t gen = g_shared->generation.load(std::memory_order_acquire);
-    if (gen > seen_generation) {
-      *out = g_shared->state;
-      if (generation) *generation = gen;
-      return true;
+  if (timeout_ms > 0) {
+    const int64_t deadline = boottime_ns() + int64_t{timeout_ms} * 1000000LL;
+    for (;;) {
+      // Sample wake sequence BEFORE checking generation so a concurrent report()
+      // cannot slip between the check and shm::wait().
+      const uint32_t seq = g_shared->wake.load(std::memory_order_acquire);
+      const uint32_t gen = g_shared->generation.load(std::memory_order_acquire);
+      if (gen != 0 && gen != seen_generation) break;
+      const int64_t left = deadline - boottime_ns();
+      if (left <= 0) break;
+      bool interrupted = false;
+      if (!shm::wait(&g_shared->wake, seq, left, &interrupted) || interrupted) break;
     }
   }
-  if (timeout_ms > 0) {
-    const uint32_t observed = g_shared->wake.load(std::memory_order_acquire);
-    shm::wait(&g_shared->wake, observed, static_cast<uint64_t>(timeout_ms) * 1000000ULL);
-  }
-  return current(out, generation);
+  shm::Hold hold(g_shared->lock);
+  const uint32_t gen = g_shared->generation.load(std::memory_order_relaxed);
+  if (gen == 0 || gen == seen_generation) return false;
+  *out = g_shared->state;
+  if (generation) *generation = gen;
+  return true;
 }
 
 }  // namespace idroid::cellular
