@@ -587,11 +587,94 @@ final class CellularLink {
         BatteryLink.post(app, buf.array());
     }
 
+    /**
+     * One-shot, zero-listener read-only snapshot from Android Host APIs.
+     * Does not start the guest, register callbacks, duplicate listeners, or post to BatteryLink.
+     */
+    private static CellularLink snapshot(Context c) {
+        Context appCtx = c.getApplicationContext();
+        CellularLink snap = new CellularLink(appCtx);
+        snap.refreshAirplaneMode();
+        snap.refreshMobileDataEnabled();
+        ConnectivityManager cm = appCtx.getSystemService(ConnectivityManager.class);
+        if (cm != null) {
+            boolean cell = false;
+            boolean wifi = false;
+            try {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                    if (caps != null) {
+                        cell = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+                        wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+                    }
+                }
+            } catch (RuntimeException ignored) {
+            }
+            snap.cellularActive = cell;
+            snap.wifiActive = wifi;
+        }
+        if (!hasReadPhoneState(appCtx)) return snap;
+        try {
+            SubscriptionManager sm = appCtx.getSystemService(SubscriptionManager.class);
+            TelephonyManager tm = appCtx.getSystemService(TelephonyManager.class);
+            if (sm == null || tm == null) return snap;
+            List<SubscriptionInfo> list = sm.getActiveSubscriptionInfoList();
+            if (list == null || list.isEmpty()) return snap;
+            int defaultDataSub = SubscriptionManager.getDefaultDataSubscriptionId();
+            int defaultVoiceSub = SubscriptionManager.getDefaultVoiceSubscriptionId();
+            int count = Math.min(list.size(), MAX_SIMS);
+            snap.activeSimCount = count;
+            for (int i = 0; i < count; i++) {
+                SubscriptionInfo info = list.get(i);
+                SlotState s = snap.slots[i];
+                s.subId = info.getSubscriptionId();
+                s.present = true;
+                s.carrier = sanitizeCarrier(info.getCarrierName() != null
+                        ? info.getCarrierName().toString()
+                        : (info.getDisplayName() != null ? info.getDisplayName().toString() : ""));
+                s.roaming = info.getDataRoaming() == SubscriptionManager.DATA_ROAMING_ENABLE;
+                s.isDataSim = (s.subId == defaultDataSub);
+                if (s.isDataSim) snap.defaultDataSlot = i;
+                if (s.subId == defaultVoiceSub) snap.defaultVoiceSlot = i;
+                TelephonyManager subTm = tm.createForSubscriptionId(s.subId);
+                int simSt = subTm.getSimState();
+                s.simState = simSt == TelephonyManager.SIM_STATE_READY ? SIM_READY
+                        : (simSt == TelephonyManager.SIM_STATE_PIN_REQUIRED
+                        || simSt == TelephonyManager.SIM_STATE_PUK_REQUIRED
+                        || simSt == TelephonyManager.SIM_STATE_NETWORK_LOCKED) ? SIM_LOCKED
+                        : (simSt == TelephonyManager.SIM_STATE_ABSENT) ? SIM_ABSENT : SIM_UNKNOWN;
+                ServiceState ss = subTm.getServiceState();
+                if (ss != null) {
+                    int st = ss.getState();
+                    s.serviceState = st == ServiceState.STATE_IN_SERVICE ? SERVICE_IN_SERVICE
+                            : st == ServiceState.STATE_EMERGENCY_ONLY ? SERVICE_EMERGENCY_ONLY
+                            : st == ServiceState.STATE_POWER_OFF ? SERVICE_POWER_OFF
+                            : SERVICE_OUT_OF_SERVICE;
+                    if (ss.getRoaming()) s.roaming = true;
+                }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    SignalStrength sig = subTm.getSignalStrength();
+                    if (sig != null) {
+                        int lvl = sig.getLevel();
+                        s.signalLevel = (byte) Math.max(0, Math.min(4, lvl));
+                    }
+                }
+                try {
+                    s.networkTech = mapNetworkTech(subTm.getDataNetworkType(), 0);
+                } catch (RuntimeException ignored) {
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return snap;
+    }
+
     /** Short one-line summary for iDroid Settings (read-only host state). */
     static String summary(Context c) {
         if (!hasReadPhoneState(c)) return "Permission required (READ_PHONE_STATE)";
         CellularLink l = instance;
-        if (l == null) return "Not started";
+        if (l == null) l = snapshot(c);
         synchronized (l.lock) {
             if (l.airplaneMode) return "Airplane mode on";
             if (l.activeSimCount <= 0) return "No active SIM";
@@ -610,14 +693,12 @@ final class CellularLink {
     /** Detailed read-only Dual-SIM status text (never includes IMSI/ICCID/IMEI/phone number). */
     static String detailText(Context c) {
         boolean perm = hasReadPhoneState(c);
-        CellularLink l = instance;
+        CellularLink live = instance;
+        CellularLink l = live != null ? live : snapshot(c);
         StringBuilder sb = new StringBuilder();
         sb.append("Read-only host cellular status (no calling, SMS, or mobile-data controls).\n\n");
         sb.append("READ_PHONE_STATE: ").append(perm ? "Granted" : "Denied").append('\n');
-        if (l == null) {
-            sb.append("Bridge: Not started\n");
-            return sb.toString();
-        }
+        sb.append("Bridge: ").append(live != null ? "Running (guest connected)" : "Idle (live host snapshot)").append('\n');
         synchronized (l.lock) {
             sb.append("Active SIMs: ").append(l.activeSimCount).append('\n');
             sb.append("Airplane mode: ").append(l.airplaneMode ? "On" : "Off").append('\n');
