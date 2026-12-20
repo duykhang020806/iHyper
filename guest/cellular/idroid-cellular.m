@@ -152,21 +152,60 @@ static NSString* carrier_of(const struct SimSlot* s) {
   return [[NSString alloc] initWithBytes:s->carrier length:n encoding:NSUTF8StringEncoding] ?: @"";
 }
 
+static NSString* ct_const(void* ct, const char* sym, NSString* fallback) {
+  if (ct) {
+    CFStringRef* p = (CFStringRef*)dlsym(ct, sym);
+    if (p && *p) {
+      NSString* s = (__bridge NSString*)(*p);
+      cell_log("ct_const %s = '%s'", sym, s.UTF8String);
+      return s;
+    }
+  }
+  cell_log("ct_const %s: fallback '%s'", sym, fallback.UTF8String);
+  return fallback;
+}
+
+static NSString* g_sim_ready = @"kCTSIMSupportSIMStatusReady";
+static NSString* g_sim_absent = @"kCTSIMSupportSIMStatusNotInserted";
+static NSString* g_sim_locked = @"kCTSIMSupportSIMStatusPINLocked";
+static NSString* g_sim_not_ready = @"kCTSIMSupportSIMStatusNotReady";
+static NSString* g_reg_home = @"kCTRegistrationStatusRegisteredHome";
+static NSString* g_reg_roam = @"kCTRegistrationStatusRegisteredRoaming";
+static NSString* g_reg_none = @"kCTRegistrationStatusNotRegistered";
+static NSString* g_rat_nr = @"CTRadioAccessTechnologyNR";
+static NSString* g_rat_lte = @"CTRadioAccessTechnologyLTE";
+static NSString* g_rat_3g = @"CTRadioAccessTechnologyWCDMA";
+static NSString* g_rat_2g = @"CTRadioAccessTechnologyEdge";
+
+static void load_ct_constants(void* ct) {
+  g_sim_ready = ct_const(ct, "kCTSIMSupportSIMStatusReady", g_sim_ready);
+  g_sim_absent = ct_const(ct, "kCTSIMSupportSIMStatusNotInserted", g_sim_absent);
+  g_sim_locked = ct_const(ct, "kCTSIMSupportSIMStatusPINLocked", g_sim_locked);
+  g_sim_not_ready = ct_const(ct, "kCTSIMSupportSIMStatusNotReady", g_sim_not_ready);
+  g_reg_home = ct_const(ct, "kCTRegistrationStatusRegisteredHome", g_reg_home);
+  g_reg_roam = ct_const(ct, "kCTRegistrationStatusRegisteredRoaming", g_reg_roam);
+  g_reg_none = ct_const(ct, "kCTRegistrationStatusNotRegistered", g_reg_none);
+  g_rat_nr = ct_const(ct, "CTRadioAccessTechnologyNR", g_rat_nr);
+  g_rat_lte = ct_const(ct, "CTRadioAccessTechnologyLTE", g_rat_lte);
+  g_rat_3g = ct_const(ct, "CTRadioAccessTechnologyWCDMA", g_rat_3g);
+  g_rat_2g = ct_const(ct, "CTRadioAccessTechnologyEdge", g_rat_2g);
+}
+
 static NSString* rat_of(uint8_t tech) {
   switch (tech) {
-    case kTech5G: return @"CTRadioAccessTechnologyNR";
-    case kTech4G: return @"CTRadioAccessTechnologyLTE";
-    case kTech3G: return @"CTRadioAccessTechnologyWCDMA";
-    case kTech2G: return @"CTRadioAccessTechnologyEdge";
+    case kTech5G: return g_rat_nr;
+    case kTech4G: return g_rat_lte;
+    case kTech3G: return g_rat_3g;
+    case kTech2G: return g_rat_2g;
     default: return @"";
   }
 }
 
 static NSString* sim_status_of(const struct SimSlot* s) {
-  if (!s->present) return @"kCTSIMSupportSIMStatusNotInserted";
-  if (s->sim_state == kSimReady) return @"kCTSIMSupportSIMStatusReady";
-  if (s->sim_state == kSimLocked) return @"kCTSIMSupportSIMStatusPINLocked";
-  return @"kCTSIMSupportSIMStatusNotReady";
+  if (!s->present) return g_sim_absent;
+  if (s->sim_state == kSimReady) return g_sim_ready;
+  if (s->sim_state == kSimLocked) return g_sim_locked;
+  return g_sim_not_ready;
 }
 
 static NSError* unsupported_error(SEL sel) {
@@ -467,9 +506,7 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
   id obj = [[cls alloc] init];
   BOOL airplane = (r->flags & kFlagAirplaneMode) != 0;
   BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
-  NSString* status = !inService ? @"kCTRegistrationStatusNotRegistered"
-                     : s->roaming ? @"kCTRegistrationStatusRegisteredRoaming"
-                     : @"kCTRegistrationStatusRegisteredHome";
+  NSString* status = !inService ? g_reg_none : s->roaming ? g_reg_roam : g_reg_home;
   safe_kvc(obj, status, @"registrationDisplayStatus");
   safe_kvc(obj, @(s->present && s->sim_state == kSimReady), @"isRegistrationForcedHome");
   safe_kvc(obj, @(inService && !s->roaming), @"isInHomeCountry");
@@ -807,9 +844,7 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
     return;
   }
   if ([clsName isEqualToString:@"CTXPCGetRegistrationStatusRequest"]) {
-    NSString* st = !inService ? @"kCTRegistrationStatusNotRegistered"
-                   : s->roaming ? @"kCTRegistrationStatusRegisteredRoaming"
-                   : @"kCTRegistrationStatusRegisteredHome";
+    NSString* st = !inService ? g_reg_none : s->roaming ? g_reg_roam : g_reg_home;
     id resp = make_response(@"CTXPCGetRegistrationStatusResponse", @"initWithStatus:", st);
     if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
     return;
@@ -989,9 +1024,7 @@ static void start_raw_xpc_listener(void) {
             }
           } else if (strcmp(reqName, "kRegistrationGetProperty") == 0) {
             if (xpc_dictionary_get_value(msg, "kRegistrationStatus")) {
-              const char* st = !inService ? "kCTRegistrationStatusNotRegistered"
-                               : s->roaming ? "kCTRegistrationStatusRegisteredRoaming"
-                               : "kCTRegistrationStatusRegisteredHome";
+              const char* st = (!inService ? g_reg_none : s->roaming ? g_reg_roam : g_reg_home).UTF8String;
               xpc_dictionary_set_string(reply, "kRegistrationStatus", st);
             }
             if (xpc_dictionary_get_value(msg, "kRegistrationOperatorName")) {
@@ -1055,6 +1088,7 @@ int main(void) {
 
     void* ct = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_NOW);
     cell_log("dlopen CoreTelephony: %s", ct ? "ok" : (dlerror() ?: "failed"));
+    load_ct_constants(ct);
 
     IdroidCellularService* service = [[IdroidCellularService alloc] init];
     [service logRuntimeInterfaces];
