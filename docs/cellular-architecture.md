@@ -24,7 +24,7 @@ Without a `com.apple.commcenter.coretelephony.xpc` / `com.apple.commcenter.xpc` 
   - Read-only `CoreTelephony` XPC compatibility daemon serving `com.apple.commcenter.coretelephony.xpc` (NSXPC) and `com.apple.commcenter.xpc` (raw XPC).
   - Blocks in `net.idroid.cellular.wait` (0% idle CPU) and pushes live updates to both NSXPC clients (`CoreTelephonyClientDelegateProxyInterface`) and registered raw `kCTEventIndicatorSignalStrength` subscribers (removed on peer disconnect/error).
   - Unset default voice slot (`-1`) returns `nil` consistently across `CTXPCGetDefaultVoiceRequest` and `getUserDefaultVoiceSubscriptionContext`.
-  - Unsupported CoreTelephony requests either invoke their reply block with `ENOTSUP` (via Apple Block ABI signature inspection in `forwardInvocation:`) or invalidate the connection so clients never hang.
+  - Unsupported CoreTelephony requests with explicit typed handlers return `ENOTSUP` / `NO` / `nil`; unknown reply-bearing selectors invalidate the `NSXPCConnection` cleanly via `protocol_signature_for_selector()` (without guessing `NSError*` positions).
   - Private `CoreTelephony` interface names and raw indicator keys (`kCTEventIndicatorSignalStrength`, `kCTIndicatorsGradedSignalStrength`, `kCTIndicatorsSignalStrengthDisplayValue`, `kCTIndicatorsSignalStrengthMaxDisplayValue`, `kCTIndicatorsRawSignalStrength`) were observed on iOS 27.2.1 (`24B156`).
 - **SpringBoard Adapter (`guest/cellular/CellularCompat.m`, `kernel/proc.cpp`):**
   - Loaded **only** into iPhone `SpringBoard.app` via `DYLD_INSERT_LIBRARIES`.
