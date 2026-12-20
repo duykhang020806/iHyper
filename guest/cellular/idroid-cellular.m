@@ -477,6 +477,50 @@ static id make_data_status(const struct Report* r, const struct SimSlot* s) {
   if (completion) completion(rat_of(v.report.slots[idx].network_tech), nil);
 }
 
+- (void)registerForNotifications:(id)req completion:(void (^)(NSError* error))completion {
+  cell_log("registerForNotifications: %s", req ? NSStringFromClass([req class]).UTF8String : "nil");
+  if (completion) completion(nil);
+}
+
+- (void)sendRequest:(id)req completionHandler:(void (^)(id response, NSError* error))completion {
+  NSString* clsName = req ? NSStringFromClass([req class]) : @"nil";
+  cell_log("sendRequest: %s", clsName.UTF8String);
+  struct Value v;
+  BOOL have = snapshot_state(&v);
+  if ([clsName containsString:@"SignalStrength"]) {
+    if (have) {
+      if (completion) completion(make_signal_strength(&v.report.slots[0]), nil);
+      return;
+    }
+  } else if ([clsName containsString:@"SubscriptionInfo"]) {
+    if (have) {
+      if (completion) completion(make_subscription_info(&v.report), nil);
+      return;
+    }
+  } else if ([clsName containsString:@"DataStatus"]) {
+    if (have) {
+      int ds = (v.report.default_data_slot >= 0 && v.report.default_data_slot < 2) ? v.report.default_data_slot : 0;
+      if (completion) completion(make_data_status(&v.report, &v.report.slots[ds]), nil);
+      return;
+    }
+  }
+  if (completion) completion(nil, unsupported_error(_cmd));
+}
+
+- (void)getStewieSupport:(void (^)(id support, NSError* error))completion {
+  if (completion) completion(nil, unsupported_error(_cmd));
+}
+
+- (void)getPrivateNetworkSimInfoForContext:(id)ctx completion:(void (^)(id info, NSError* error))completion {
+  (void)ctx;
+  if (completion) completion(nil, nil);
+}
+
+- (void)getCallCapabilities:(id)ctx completion:(void (^)(id caps, NSError* error))completion {
+  (void)ctx;
+  if (completion) completion(nil, nil);
+}
+
 // Log any unrecognized CTXPCService* selector instead of crashing, so we can see
 // the exact iOS 27.2.1 call graph in syslog.
 - (NSMethodSignature*)methodSignatureForSelector:(SEL)sel {
@@ -567,6 +611,52 @@ static void start_raw_xpc_listener(void) {
       cell_log("commcenter.xpc req pid=%d keys=[%s]", (int)pid, keys.UTF8String);
       xpc_object_t reply = xpc_dictionary_create_reply(msg);
       if (reply) {
+        struct Value v;
+        BOOL have = snapshot_state(&v);
+        const char* reqName = xpc_dictionary_get_string(msg, "kRequest");
+        if (have && reqName) {
+          const struct SimSlot* s = &v.report.slots[(v.report.default_data_slot == 1) ? 1 : 0];
+          BOOL airplane = (v.report.flags & kFlagAirplaneMode) != 0;
+          BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
+          BOOL dataOn = (v.report.flags & kFlagMobileDataEnabled) != 0;
+          if (strcmp(reqName, "kRegistrationGetProperty") == 0) {
+            if (xpc_dictionary_get_value(msg, "kRegistrationStatus")) {
+              const char* st = !inService ? "kCTRegistrationStatusNotRegistered"
+                               : s->roaming ? "kCTRegistrationStatusRegisteredRoaming"
+                               : "kCTRegistrationStatusRegisteredHome";
+              xpc_dictionary_set_string(reply, "kRegistrationStatus", st);
+            }
+            if (xpc_dictionary_get_value(msg, "kRegistrationOperatorName")) {
+              xpc_dictionary_set_string(reply, "kRegistrationOperatorName", carrier_of(s).UTF8String);
+            }
+            if (xpc_dictionary_get_value(msg, "kRegistrationIsDataAttached")) {
+              xpc_dictionary_set_bool(reply, "kRegistrationIsDataAttached", inService && dataOn);
+            }
+            if (xpc_dictionary_get_value(msg, "kRegistrationIsInHomeCountry")) {
+              xpc_dictionary_set_bool(reply, "kRegistrationIsInHomeCountry", s->present && !s->roaming);
+            }
+            if (xpc_dictionary_get_value(msg, "kRegistrationEmergencyCallBackMode")) {
+              xpc_dictionary_set_bool(reply, "kRegistrationEmergencyCallBackMode", false);
+            }
+          } else if (strcmp(reqName, "kPacketGetProperty") == 0) {
+            if (xpc_dictionary_get_value(msg, "kCellularDataEnabled")) {
+              xpc_dictionary_set_bool(reply, "kCellularDataEnabled", dataOn);
+            }
+            if (xpc_dictionary_get_value(msg, "kCellularDataCapable")) {
+              xpc_dictionary_set_bool(reply, "kCellularDataCapable", v.report.active_sim_count > 0);
+            }
+            if (xpc_dictionary_get_value(msg, "kAirplaneMode")) {
+              xpc_dictionary_set_bool(reply, "kAirplaneMode", airplane);
+            }
+          } else if (strcmp(reqName, "kSubscriberGetSimState") == 0) {
+            xpc_dictionary_set_string(reply, "kSubscriberGetSimState", sim_status_of(s).UTF8String);
+          } else if (strcmp(reqName, "kRegistrationProviderName") == 0) {
+            xpc_dictionary_set_string(reply, "kRegistrationProviderName", carrier_of(s).UTF8String);
+          } else if (strcmp(reqName, "kGetDataStatus") == 0) {
+            xpc_dictionary_set_bool(reply, "kPacketContextAttached", inService && dataOn);
+            xpc_dictionary_set_bool(reply, "kPacketContextRoamAllowed", s->roaming != 0);
+          }
+        }
         xpc_connection_send_message(peer, reply);
       }
     });
