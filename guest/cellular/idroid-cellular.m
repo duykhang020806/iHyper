@@ -965,6 +965,11 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
   if (completion) completion(nil, nil);
 }
 
+- (void)getPrivateNetworkCapabilitiesForContext:(id)ctx completion:(void (^)(id caps, NSError* error))completion {
+  (void)ctx;
+  if (completion) completion(nil, nil);
+}
+
 - (void)getCallCapabilities:(id)ctx completion:(void (^)(id caps, NSError* error))completion {
   (void)ctx;
   if (completion) completion(nil, nil);
