@@ -316,6 +316,7 @@ public final class MainActivity extends Activity {
         displayManager = getSystemService(DisplayManager.class);
         powerManager = getSystemService(android.os.PowerManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
+        if (Device.current(this).ios()) CellularLink.start(this);  // read-only Dual-SIM state ('IDCL')
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
