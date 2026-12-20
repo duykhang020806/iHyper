@@ -766,6 +766,14 @@ static Protocol* find_delegate_protocol(void) {
   if (completion) completion(cap, nil);
 }
 
+- (void)setAssertionForConnectionType:(int)type
+                               enable:(BOOL)enable
+                           completion:(void (^)(NSError* error))completion {
+  (void)type;
+  (void)enable;
+  if (completion) completion(unsupported_error(_cmd));
+}
+
 - (void)setPacketContextActiveByServiceType:(id)svc
                              connectionType:(id)type
                                      active:(id)active
