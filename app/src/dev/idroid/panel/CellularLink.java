@@ -102,6 +102,7 @@ final class CellularLink {
     private final Executor executor = Runnable::run;
     private boolean started;
     private boolean airplaneMode;
+    private boolean mobileDataEnabled;
     private boolean cellularActive;
     private boolean wifiActive;
     private int activeSimCount;
@@ -110,6 +111,8 @@ final class CellularLink {
     private SubscriptionManager.OnSubscriptionsChangedListener subListener;
     private ConnectivityManager.NetworkCallback netCallback;
     private BroadcastReceiver receiver;
+    private static final String ASKED = "cellular-phone-state-asked";
+    static final int REQUEST = 42;
 
     private CellularLink(Context c) {
         app = c;
@@ -118,6 +121,30 @@ final class CellularLink {
     static synchronized void start(Context c) {
         if (instance == null) instance = new CellularLink(c.getApplicationContext());
         instance.begin();
+    }
+
+    /** Asks once for optional READ_PHONE_STATE; denial is remembered cleanly. */
+    static void ask(android.app.Activity a) {
+        if (hasReadPhoneState(a)) return;
+        android.content.SharedPreferences prefs = a.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        if (prefs.getBoolean(ASKED, false)) return;
+        prefs.edit().putBoolean(ASKED, true).apply();
+        a.requestPermissions(new String[] {Manifest.permission.READ_PHONE_STATE}, REQUEST);
+    }
+
+    /** Re-checks permission, airplane mode, mobile data, and active subscriptions. */
+    static void onPermissionChanged(Context c) {
+        CellularLink link;
+        synchronized (CellularLink.class) {
+            if (instance == null) instance = new CellularLink(c.getApplicationContext());
+            link = instance;
+        }
+        link.begin();
+        link.refreshAirplaneMode();
+        link.refreshMobileDataEnabled();
+        link.registerSubscriptionsListener();
+        link.refreshSubscriptions();
+        link.publish();
     }
 
     static boolean hasReadPhoneState(Context c) {
@@ -133,6 +160,7 @@ final class CellularLink {
         registerAirplaneReceiver();
         registerNetworkCallback();
         refreshAirplaneMode();
+        refreshMobileDataEnabled();
         registerSubscriptionsListener();
         refreshSubscriptions();
         publish();
@@ -162,6 +190,26 @@ final class CellularLink {
         }
     }
 
+    private void refreshMobileDataEnabled() {
+        boolean on = false;
+        try {
+            TelephonyManager tm = app.getSystemService(TelephonyManager.class);
+            if (tm != null && hasReadPhoneState(app)) {
+                int dataSub = SubscriptionManager.getDefaultDataSubscriptionId();
+                TelephonyManager dataTm = dataSub != SubscriptionManager.INVALID_SUBSCRIPTION_ID
+                        ? tm.createForSubscriptionId(dataSub) : tm;
+                on = dataTm.isDataEnabled();
+            } else {
+                on = Settings.Global.getInt(app.getContentResolver(), "mobile_data", 0) != 0;
+            }
+        } catch (RuntimeException e) {
+            on = Settings.Global.getInt(app.getContentResolver(), "mobile_data", 0) != 0;
+        }
+        synchronized (lock) {
+            mobileDataEnabled = on;
+        }
+    }
+
     private void registerNetworkCallback() {
         ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
         if (cm == null) return;
@@ -188,7 +236,7 @@ final class CellularLink {
         try {
             cm.registerNetworkCallback(req, netCallback);
             refreshActiveTransports(cm);
-        } catch (SecurityException | RuntimeException e) {
+        } catch (RuntimeException e) {
             Log.w(TAG, "cellular: network callback unavailable: " + e.getMessage());
         }
     }
@@ -211,27 +259,36 @@ final class CellularLink {
             cellularActive = cell;
             wifiActive = wifi;
         }
+        refreshMobileDataEnabled();
         publish();
     }
 
     private void registerSubscriptionsListener() {
         if (!hasReadPhoneState(app)) return;
+        synchronized (lock) {
+            if (subListener != null) return;
+        }
         SubscriptionManager sm = app.getSystemService(SubscriptionManager.class);
         if (sm == null) return;
-        subListener = new SubscriptionManager.OnSubscriptionsChangedListener() {
+        SubscriptionManager.OnSubscriptionsChangedListener listener =
+                new SubscriptionManager.OnSubscriptionsChangedListener() {
             @Override
             public void onSubscriptionsChanged() {
+                refreshMobileDataEnabled();
                 refreshSubscriptions();
                 publish();
             }
         };
         try {
             if (Build.VERSION.SDK_INT >= 30) {
-                sm.addOnSubscriptionsChangedListener(executor, subListener);
+                sm.addOnSubscriptionsChangedListener(executor, listener);
             } else {
-                sm.addOnSubscriptionsChangedListener(subListener);
+                sm.addOnSubscriptionsChangedListener(listener);
             }
-        } catch (SecurityException | RuntimeException e) {
+            synchronized (lock) {
+                subListener = listener;
+            }
+        } catch (RuntimeException e) {
             Log.w(TAG, "cellular: subscription listener unavailable: " + e.getMessage());
         }
     }
@@ -262,7 +319,7 @@ final class CellularLink {
         List<SubscriptionInfo> active;
         try {
             active = sm.getActiveSubscriptionInfoList();
-        } catch (SecurityException | RuntimeException e) {
+        } catch (RuntimeException e) {
             Log.w(TAG, "cellular: cannot list subscriptions: " + e.getMessage());
             return;
         }
@@ -333,7 +390,7 @@ final class CellularLink {
             try {
                 subTm.registerTelephonyCallback(executor, cb);
                 callbacks.put(subId, cb);
-            } catch (SecurityException | RuntimeException e) {
+            } catch (RuntimeException e) {
                 Log.w(TAG, "cellular: TelephonyCallback refused for slot " + slotIdx + ": " + e.getMessage());
             }
         } else {
@@ -343,7 +400,7 @@ final class CellularLink {
                         PhoneStateListener.LISTEN_SIGNAL_STRENGTHS
                                 | PhoneStateListener.LISTEN_SERVICE_STATE);
                 callbacks.put(subId, listener);
-            } catch (SecurityException | RuntimeException e) {
+            } catch (RuntimeException e) {
                 Log.w(TAG, "cellular: PhoneStateListener refused for slot " + slotIdx + ": " + e.getMessage());
             }
         }
@@ -495,6 +552,7 @@ final class CellularLink {
         if (hasReadPhoneState(app)) flags |= FLAG_PERMISSION_GRANTED;
         synchronized (lock) {
             if (airplaneMode) flags |= FLAG_AIRPLANE_MODE;
+            if (mobileDataEnabled) flags |= FLAG_MOBILE_DATA_ENABLED;
             if (cellularActive) flags |= FLAG_CELLULAR_ACTIVE;
             if (wifiActive) flags |= FLAG_WIFI_ACTIVE;
             buf.putInt(MAGIC);
