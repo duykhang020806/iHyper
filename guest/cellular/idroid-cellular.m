@@ -688,6 +688,16 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
       if (ds && [proxy respondsToSelector:s])
         ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, ds);
     }
+    if (i == 0 && conn.processIdentifier < 100) {
+      id info = make_signal_strength(slot);
+      id ds = make_display_status(slot, &v.report);
+      cell_log("sample pid=%d slot0 sim=%s ctx=%s sig=%s ds=%s",
+               conn.processIdentifier,
+               sim_status_of(slot).UTF8String,
+               [[ctx description] UTF8String] ?: "?",
+               [[info description] UTF8String] ?: "?",
+               [[ds description] UTF8String] ?: "?");
+    }
     if ([sels containsObject:@"dataStatus:dataStatusInfo:"]) {
       SEL s = NSSelectorFromString(@"dataStatus:dataStatusInfo:");
       id ds = make_data_status(&v.report, slot);
@@ -784,6 +794,7 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
   if ([clsName isEqualToString:@"CTXPCSimStatusRequest"]) {
     NSString* st = sim_status_of(s);
     id resp = make_response(@"CTXPCSimCommonResultResponse", @"initWithResult:", st);
+    cell_log("simStatus resp slot=%ld -> %s", (long)idx, resp ? [[resp description] UTF8String] : "nil");
     if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
     return;
   }
