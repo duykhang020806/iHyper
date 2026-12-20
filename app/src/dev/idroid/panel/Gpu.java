@@ -35,9 +35,8 @@ final class Gpu {
     // Abstract socket names are shared with other boots, including hosts started by run-as.
     // Never reuse a name across launches, even when retrying the same device and driver.
     static String newSocket(boolean probe) {
-        return (probe ? "@dev.idroid.panel.gpu-probe." : "@dev.idroid.panel.gpu.") + UUID.randomUUID();
+        return (probe ? "@dev.idroid.panel.cellular.gpu-probe." : "@dev.idroid.panel.cellular.gpu.") + UUID.randomUUID();
     }
-
     /** The Metal bundle: the phone's, the watch's, and macOS's (Contents/MacOS layout). */
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
     private static final String WATCH_BUNDLE = "assets/gpu-watch/reims-graphics.bundle/";
