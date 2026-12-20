@@ -119,9 +119,15 @@ static BOOL is_control_center_visible(void) {
   if (![ccCls respondsToSelector:selShared]) return NO;
   id cc = ((id (*)(id, SEL))objc_msgSend)(ccCls, selShared);
   if (!cc) return NO;
+  SEL selPresented = sel_registerName("isPresented");
+  if ([cc respondsToSelector:selPresented] &&
+      ((BOOL (*)(id, SEL))objc_msgSend)(cc, selPresented))
+    return YES;
   SEL selVisible = sel_registerName("isVisible");
-  if (![cc respondsToSelector:selVisible]) return NO;
-  return ((BOOL (*)(id, SEL))objc_msgSend)(cc, selVisible);
+  if ([cc respondsToSelector:selVisible] &&
+      ((BOOL (*)(id, SEL))objc_msgSend)(cc, selVisible))
+    return YES;
+  return NO;
 }
 
 static BOOL should_hide_cc_status_bar(id view) {
