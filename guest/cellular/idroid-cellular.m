@@ -35,6 +35,7 @@
 
 extern xpc_connection_t idroid_mach_listener(const char*, dispatch_queue_t, uint64_t)
     __asm__("_xpc_connection_create_mach_service");
+extern pid_t idroid_xpc_get_pid(xpc_connection_t) __asm__("_xpc_connection_get_pid");
 
 static NSString* const kCellularServiceName = @"com.apple.commcenter.coretelephony.xpc";
 static const char kRawXpcServiceName[] = "com.apple.commcenter.xpc";
@@ -548,7 +549,7 @@ static void start_raw_xpc_listener(void) {
   xpc_connection_set_event_handler(listener, ^(xpc_object_t event) {
     if (xpc_get_type(event) != XPC_TYPE_CONNECTION) return;
     xpc_connection_t peer = (xpc_connection_t)event;
-    pid_t pid = xpc_connection_get_pid(peer);
+    pid_t pid = idroid_xpc_get_pid(peer);
     cell_log("commcenter.xpc client connected (pid=%d)", (int)pid);
     xpc_connection_set_target_queue(peer, q);
     xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
