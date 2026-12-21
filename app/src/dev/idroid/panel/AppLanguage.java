@@ -131,8 +131,7 @@ final class AppLanguage {
     static boolean needsRefresh(Context c) {
         Locale want = locale(c);
         Locale have = c.getResources().getConfiguration().getLocales().get(0);
-        return !have.getLanguage().equals(want.getLanguage())
-                || !have.getCountry().equals(want.getCountry());
+        return LocaleRefresh.needed(have, want);
     }
 
     private static int indexOf(String tag) {
