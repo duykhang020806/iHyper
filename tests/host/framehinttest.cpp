@@ -711,8 +711,10 @@ void test_concurrent_rename_during_adpf_selection() {
         "ADPF session count matches ranked threads with no out-of-bounds read");
 }
 
+constexpr int64_t kGuestWorkTestPeriodNs = 1000000000 / 144;
+
 void test_guest_work() {
-  constexpr int64_t ms = 1000000, period = 1000000000 / 144;
+  constexpr int64_t ms = 1000000, period = kGuestWorkTestPeriodNs;
   uint64_t ns = 0;
   auto parse = [&](const std::string& text) {
     return GuestWork::parse_runtime(text.data(), text.size(), &ns);
@@ -731,7 +733,7 @@ void test_guest_work() {
   seams.guest_runtime = seam_runtime;
   FrameHint hint(seam_say, seams, &fake);
   for (int id : {500, 501, 502, 503}) hint.add_guest(id, id == 501);
-  auto frame = [&](int64_t elapsed, int64_t cpu, bool drawn = true, int64_t p = period) {
+  auto frame = [&](int64_t elapsed, int64_t cpu, bool drawn = true, int64_t p = kGuestWorkTestPeriodNs) {
     fake.now += elapsed;
     fake.runtime[502] += cpu;
     fake.runtime[503] += ms / 3;
