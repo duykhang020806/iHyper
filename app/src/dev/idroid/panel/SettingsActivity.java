@@ -742,7 +742,7 @@ public final class SettingsActivity extends Activity {
     private java.util.List<android.content.res.Resources> searchLocaleResources() {
         if (searchLocaleResources == null) {
             searchLocaleResources = new java.util.ArrayList<>();
-            String[] tags = {"en", "tr", "ja", "zh", "zh-Hant", "in", "ko", "ru"};
+            String[] tags = {"en", "tr", "ja", "zh", "zh-Hant", "in", "ms", "ko", "ru"};
             android.content.res.Configuration base =
                     new android.content.res.Configuration(getResources().getConfiguration());
             for (String tag : tags) {
