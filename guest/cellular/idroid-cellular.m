@@ -77,25 +77,24 @@ static NSString* g_rat_lte = @"CTRadioAccessTechnologyLTE";
 static NSString* g_rat_3g = @"CTRadioAccessTechnologyWCDMA";
 static NSString* g_rat_2g = @"CTRadioAccessTechnologyEdge";
 
+static NSString* ct_const(void* ct, const char* sym, NSString* fallback) {
+  if (!ct) return fallback;
+  CFStringRef* p = (CFStringRef*)dlsym(ct, sym);
+  return (p && *p) ? (__bridge NSString*)(*p) : fallback;
+}
+
 static void load_ct_constants(void* ct) {
-  if (!ct) return;
-  struct { NSString** dst; const char* sym; } kMap[] = {
-      {&g_sim_ready, "kCTSIMSupportSIMStatusReady"},
-      {&g_sim_absent, "kCTSIMSupportSIMStatusNotInserted"},
-      {&g_sim_locked, "kCTSIMSupportSIMStatusPINLocked"},
-      {&g_sim_not_ready, "kCTSIMSupportSIMStatusNotReady"},
-      {&g_reg_home, "kCTRegistrationStatusRegisteredHome"},
-      {&g_reg_roam, "kCTRegistrationStatusRegisteredRoaming"},
-      {&g_reg_none, "kCTRegistrationStatusNotRegistered"},
-      {&g_rat_nr, "CTRadioAccessTechnologyNR"},
-      {&g_rat_lte, "CTRadioAccessTechnologyLTE"},
-      {&g_rat_3g, "CTRadioAccessTechnologyWCDMA"},
-      {&g_rat_2g, "CTRadioAccessTechnologyEdge"},
-  };
-  for (size_t i = 0; i < sizeof(kMap) / sizeof(kMap[0]); i++) {
-    CFStringRef* p = (CFStringRef*)dlsym(ct, kMap[i].sym);
-    if (p && *p) *kMap[i].dst = (__bridge NSString*)(*p);
-  }
+  g_sim_ready = ct_const(ct, "kCTSIMSupportSIMStatusReady", g_sim_ready);
+  g_sim_absent = ct_const(ct, "kCTSIMSupportSIMStatusNotInserted", g_sim_absent);
+  g_sim_locked = ct_const(ct, "kCTSIMSupportSIMStatusPINLocked", g_sim_locked);
+  g_sim_not_ready = ct_const(ct, "kCTSIMSupportSIMStatusNotReady", g_sim_not_ready);
+  g_reg_home = ct_const(ct, "kCTRegistrationStatusRegisteredHome", g_reg_home);
+  g_reg_roam = ct_const(ct, "kCTRegistrationStatusRegisteredRoaming", g_reg_roam);
+  g_reg_none = ct_const(ct, "kCTRegistrationStatusNotRegistered", g_reg_none);
+  g_rat_nr = ct_const(ct, "CTRadioAccessTechnologyNR", g_rat_nr);
+  g_rat_lte = ct_const(ct, "CTRadioAccessTechnologyLTE", g_rat_lte);
+  g_rat_3g = ct_const(ct, "CTRadioAccessTechnologyWCDMA", g_rat_3g);
+  g_rat_2g = ct_const(ct, "CTRadioAccessTechnologyEdge", g_rat_2g);
 }
 
 static int default_slot_index(const struct Report* r) {

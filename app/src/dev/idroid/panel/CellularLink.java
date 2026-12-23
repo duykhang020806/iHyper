@@ -167,8 +167,8 @@ final class CellularLink {
             started = true;
             gen = ++sessionGen;
         }
-        registerAirplaneReceiver();
-        registerNetworkCallback();
+        registerAirplaneReceiver(gen);
+        registerNetworkCallback(gen);
         refreshFlags();
         // Construct/register telephony listeners on the main Looper (Kernel.boot has no Looper).
         executor.execute(() -> {
@@ -210,14 +210,26 @@ final class CellularLink {
         if (tm != null) synchronized (lock) { clearCallbacksLocked(tm); }
     }
 
-    private void registerAirplaneReceiver() {
+    private void registerAirplaneReceiver(final int gen) {
         receiver = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
+                synchronized (lock) { if (!started || sessionGen != gen) return; }
                 refreshFlags();
+                String action = intent != null ? intent.getAction() : null;
+                if (!Intent.ACTION_AIRPLANE_MODE_CHANGED.equals(action)) {
+                    executor.execute(() -> {
+                        synchronized (lock) { if (!started || sessionGen != gen) return; }
+                        refreshSubscriptions(gen);
+                        publish();
+                    });
+                    return;
+                }
                 publish();
             }
         };
         IntentFilter filter = new IntentFilter(Intent.ACTION_AIRPLANE_MODE_CHANGED);
+        filter.addAction("android.intent.action.ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED");
+        filter.addAction("android.intent.action.ACTION_DEFAULT_VOICE_SUBSCRIPTION_CHANGED");
         if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
         else app.registerReceiver(receiver, filter);
     }
@@ -244,7 +256,7 @@ final class CellularLink {
         }
     }
 
-    private void registerNetworkCallback() {
+    private void registerNetworkCallback(final int gen) {
         ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
         if (cm == null) return;
         NetworkRequest req = new NetworkRequest.Builder()
@@ -252,19 +264,20 @@ final class CellularLink {
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .build();
         netCallback = new ConnectivityManager.NetworkCallback() {
-            @Override public void onAvailable(Network n) { refreshActiveTransports(cm); }
-            @Override public void onLost(Network n) { refreshActiveTransports(cm); }
-            @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities c) { refreshActiveTransports(cm); }
+            @Override public void onAvailable(Network n) { refreshActiveTransports(cm, gen); }
+            @Override public void onLost(Network n) { refreshActiveTransports(cm, gen); }
+            @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities c) { refreshActiveTransports(cm, gen); }
         };
         try {
             cm.registerNetworkCallback(req, netCallback);
-            refreshActiveTransports(cm);
+            refreshActiveTransports(cm, gen);
         } catch (RuntimeException e) {
             Log.w(TAG, "cellular: network callback unavailable: " + e.getMessage());
         }
     }
 
-    private void refreshActiveTransports(ConnectivityManager cm) {
+    private void refreshActiveTransports(ConnectivityManager cm, final int gen) {
+        synchronized (lock) { if (!started || sessionGen != gen) return; }
         boolean cell = false, wifi = false;
         try {
             Network active = cm.getActiveNetwork();
@@ -275,6 +288,7 @@ final class CellularLink {
             }
         } catch (RuntimeException ignored) {}
         synchronized (lock) {
+            if (!started || sessionGen != gen) return;
             cellularActive = cell;
             wifiActive = wifi;
         }
@@ -426,9 +440,11 @@ final class CellularLink {
                 callbacks.put(subId, cb);
             } else {
                 PhoneStateListener l = new LegacyListener(idx, gen, subTm);
-                subTm.listen(l, PhoneStateListener.LISTEN_SIGNAL_STRENGTHS
+                int events = PhoneStateListener.LISTEN_SIGNAL_STRENGTHS
                         | PhoneStateListener.LISTEN_SERVICE_STATE
-                        | PhoneStateListener.LISTEN_DATA_CONNECTION_STATE);
+                        | PhoneStateListener.LISTEN_DATA_CONNECTION_STATE;
+                if (Build.VERSION.SDK_INT == 30) events |= PhoneStateListener.LISTEN_DISPLAY_INFO_CHANGED;
+                subTm.listen(l, events);
                 callbacks.put(subId, l);
             }
         } catch (RuntimeException e) {
@@ -461,6 +477,10 @@ final class CellularLink {
         @Override public void onServiceStateChanged(ServiceState s) { updateServiceState(slotIdx, s, gen, subTm); }
         @Override public void onDataConnectionStateChanged(int state, int networkType) {
             updateTech(slotIdx, mapNetworkTech(networkType, 0, Build.VERSION.SDK_INT), gen);
+        }
+        @Override public void onDisplayInfoChanged(TelephonyDisplayInfo info) {
+            if (info == null || slotIdx < 0 || slotIdx >= MAX_SIMS) return;
+            updateTech(slotIdx, mapNetworkTech(info.getNetworkType(), info.getOverrideNetworkType(), Build.VERSION.SDK_INT), gen);
         }
     }
 
