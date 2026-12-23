@@ -307,7 +307,11 @@ def control_number(data: dict, key: str, default, low: float, high: float):
     value = data.get(key, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise InvalidControl(f"{key} is not a number")
-    if not math.isfinite(value) or not low <= value <= high:
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        raise InvalidControl(f"{key} is outside {low:g}..{high:g}")
+    if not finite or not low <= value <= high:
         raise InvalidControl(f"{key} is outside {low:g}..{high:g}")
     return value
 
