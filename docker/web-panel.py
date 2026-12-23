@@ -233,6 +233,8 @@ class PanelBridge:
                     elif magic == POWER:
                         with self.lock:
                             self.power = bool(a)
+                    else:
+                        raise ValueError(f"unknown panel packet magic: {magic:#x}")
             except Exception:
                 with self.lock:
                     self.connected = False
