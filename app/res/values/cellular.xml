@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_cellular_status">Cellular status</string>
+    <string name="settings_cellular_status_on">Mirrors signal bars, carrier, and network type (read-only)</string>
+    <string name="settings_cellular_status_off">Off — turn on to grant Phone permission</string>
+    <string name="settings_cellular_status_help">Requests Android Phone permission (READ_PHONE_STATE) only when turned on, so iDroid can mirror your phone’s live signal bars, carrier name, network type, and mobile data state into iOS’s Status Bar and Control Center. Phone numbers, IMEI, IMSI, and ICCID are never read or transmitted. Turning this off stops all listeners and clears the reported state.</string>
+</resources>

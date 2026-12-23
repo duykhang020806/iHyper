@@ -52,6 +52,7 @@ scripts/build-gamepad.sh    # controller feedback      -> build/guest-gamepad
 scripts/build-dns.sh        # DNS for Network.framework -> build/guest-dns
 scripts/build-installer.sh  # IPA installer, Maps/share/sensors and Mac input agent -> build/guest-installer
 scripts/build-location.sh   # the location daemon       -> build/guest-location
+scripts/build-cellular.sh   # the cellular daemon       -> build/guest-cellular
 scripts/build-apk.sh        # the Android app           -> build/apk/idroid.apk
 ```
 

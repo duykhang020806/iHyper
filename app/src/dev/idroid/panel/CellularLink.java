@@ -109,11 +109,14 @@ final class CellularLink {
     private int activeSimCount;
     private int defaultDataSlot = -1;
     private int defaultVoiceSlot = -1;
+    private int lastDataSubId = SubscriptionManager.INVALID_SUBSCRIPTION_ID;
+    private int lastVoiceSubId = SubscriptionManager.INVALID_SUBSCRIPTION_ID;
     private SubscriptionManager.OnSubscriptionsChangedListener subListener;
     private ConnectivityManager.NetworkCallback netCallback;
     private BroadcastReceiver receiver;
-    private static final String ASKED = "cellular-phone-state-asked";
+    static final String ENABLED = "cellular-enabled";
     static final int REQUEST = 42;
+    private static final int NETWORK_TYPE_NR = 20;  // TelephonyManager.NETWORK_TYPE_NR (API 29+)
 
     private CellularLink(Context c) {
         app = c;
@@ -126,13 +129,27 @@ final class CellularLink {
         }
     }
 
-    private static boolean supported(Context c) {
+    static boolean supported(Context c) {
         return Device.current(c) == Device.PHONE
                 && c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY);
     }
 
+    static boolean enabled(Context c) {
+        return supported(c)
+                && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(ENABLED, false);
+    }
+
+    static synchronized void setEnabled(Context c, boolean on) {
+        c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(ENABLED, on).apply();
+        if (on) {
+            start(c);
+        } else {
+            stop();
+        }
+    }
+
     static synchronized void start(Context c) {
-        if (!supported(c)) {
+        if (!enabled(c) || !hasReadPhoneState(c)) {
             stop();
             return;
         }
@@ -144,19 +161,9 @@ final class CellularLink {
         if (instance != null) instance.shutdown();
     }
 
-    /** Asks once for optional READ_PHONE_STATE on telephony-capable iPhones; denial is remembered cleanly. */
-    static void ask(android.app.Activity a) {
-        if (!supported(a)) return;
-        if (hasReadPhoneState(a)) return;
-        android.content.SharedPreferences prefs = a.getSharedPreferences("panel", Context.MODE_PRIVATE);
-        if (prefs.getBoolean(ASKED, false)) return;
-        prefs.edit().putBoolean(ASKED, true).apply();
-        a.requestPermissions(new String[] {Manifest.permission.READ_PHONE_STATE}, REQUEST);
-    }
-
-    /** Refreshes an already-active session after permission changes; never restarts a stopped guest. */
+    /** Refreshes an already-active session after permission changes; stops and clears if revoked/disabled. */
     static void onPermissionChanged(Context c) {
-        if (!supported(c)) {
+        if (!enabled(c) || !hasReadPhoneState(c)) {
             stop();
             return;
         }
@@ -201,7 +208,16 @@ final class CellularLink {
             netCallback = null;
             sl = subListener;
             subListener = null;
+            clearSlotsLocked();
+            airplaneMode = false;
+            mobileDataEnabled = false;
+            cellularActive = false;
+            wifiActive = false;
+            lastDataSubId = SubscriptionManager.INVALID_SUBSCRIPTION_ID;
+            lastVoiceSubId = SubscriptionManager.INVALID_SUBSCRIPTION_ID;
         }
+        // Clear any stale bars inside the running guest before releasing listeners.
+        publishEmpty();
         if (r != null) {
             try { app.unregisterReceiver(r); } catch (RuntimeException ignored) {}
         }
@@ -384,6 +400,24 @@ final class CellularLink {
         }
     }
 
+    private void clearSlotsLocked() {
+        activeSimCount = 0;
+        defaultDataSlot = -1;
+        defaultVoiceSlot = -1;
+        for (SlotState s : slots) {
+            s.subId = SubscriptionManager.INVALID_SUBSCRIPTION_ID;
+            s.present = false;
+            s.simState = SIM_UNKNOWN;
+            s.signalLevel = 0;
+            s.networkTech = TECH_NONE;
+            s.serviceState = SERVICE_OUT_OF_SERVICE;
+            s.roaming = false;
+            s.isDataSim = false;
+            s.dbm = 0;
+            s.carrier = "";
+        }
+    }
+
     private void refreshSubscriptions(final int gen) {
         synchronized (lock) {
             if (!started || sessionGen != gen) return;
@@ -391,20 +425,7 @@ final class CellularLink {
         if (!hasReadPhoneState(app)) {
             synchronized (lock) {
                 if (!started || sessionGen != gen) return;
-                activeSimCount = 0;
-                defaultDataSlot = -1;
-                defaultVoiceSlot = -1;
-                for (SlotState s : slots) {
-                    s.present = false;
-                    s.simState = SIM_UNKNOWN;
-                    s.signalLevel = 0;
-                    s.networkTech = TECH_NONE;
-                    s.serviceState = SERVICE_OUT_OF_SERVICE;
-                    s.roaming = false;
-                    s.isDataSim = false;
-                    s.dbm = 0;
-                    s.carrier = "";
-                }
+                clearSlotsLocked();
             }
             return;
         }
@@ -423,44 +444,77 @@ final class CellularLink {
 
         synchronized (lock) {
             if (!started || sessionGen != gen) return;
-            clearCallbacksLocked(tm);
-            for (SlotState s : slots) {
-                s.subId = SubscriptionManager.INVALID_SUBSCRIPTION_ID;
-                s.present = false;
-                s.simState = SIM_ABSENT;
-                s.signalLevel = 0;
-                s.networkTech = TECH_NONE;
-                s.serviceState = SERVICE_OUT_OF_SERVICE;
-                s.roaming = false;
-                s.isDataSim = false;
-                s.dbm = 0;
-                s.carrier = "";
+            int[] prevSubIds = new int[MAX_SIMS];
+            boolean[] prevPresent = new boolean[MAX_SIMS];
+            for (int i = 0; i < MAX_SIMS; i++) {
+                prevSubIds[i] = slots[i].subId;
+                prevPresent[i] = slots[i].present;
             }
+            boolean[] seen = new boolean[MAX_SIMS];
+            boolean defaultsChanged = (dataSubId != lastDataSubId || voiceSubId != lastVoiceSubId);
+            lastDataSubId = dataSubId;
+            lastVoiceSubId = voiceSubId;
             activeSimCount = 0;
             defaultDataSlot = -1;
             defaultVoiceSlot = -1;
-            if (active == null) return;
-            for (SubscriptionInfo info : active) {
-                int slotIdx = info.getSimSlotIndex();
-                if (slotIdx < 0 || slotIdx >= MAX_SIMS) {
-                    if (activeSimCount < MAX_SIMS) slotIdx = activeSimCount;
-                    else continue;
+            boolean membershipChanged = false;
+            if (active != null) {
+                for (SubscriptionInfo info : active) {
+                    int slotIdx = info.getSimSlotIndex();
+                    if (slotIdx < 0 || slotIdx >= MAX_SIMS) {
+                        if (activeSimCount < MAX_SIMS) slotIdx = activeSimCount;
+                        else continue;
+                    }
+                    SlotState s = slots[slotIdx];
+                    int subId = info.getSubscriptionId();
+                    boolean sameSub = prevPresent[slotIdx] && prevSubIds[slotIdx] == subId;
+                    if (!sameSub) {
+                        membershipChanged = true;
+                        s.signalLevel = 0;
+                        s.networkTech = TECH_NONE;
+                        s.serviceState = SERVICE_OUT_OF_SERVICE;
+                        s.roaming = false;
+                        s.dbm = 0;
+                    }
+                    s.subId = subId;
+                    s.present = true;
+                    s.simState = SIM_READY;
+                    CharSequence name = info.getCarrierName();
+                    if (name == null || name.length() == 0) name = info.getDisplayName();
+                    s.carrier = sanitizeCarrier(name != null ? name.toString() : "");
+                    s.isDataSim = (subId == dataSubId);
+                    if (subId == dataSubId) defaultDataSlot = slotIdx;
+                    if (subId == voiceSubId) defaultVoiceSlot = slotIdx;
+                    seen[slotIdx] = true;
+                    activeSimCount++;
                 }
-                SlotState s = slots[slotIdx];
-                s.subId = info.getSubscriptionId();
-                s.present = true;
-                s.simState = SIM_READY;
-                CharSequence name = info.getCarrierName();
-                if (name == null || name.length() == 0) name = info.getDisplayName();
-                s.carrier = sanitizeCarrier(name != null ? name.toString() : "");
-                s.isDataSim = (s.subId == dataSubId);
-                if (s.subId == dataSubId) defaultDataSlot = slotIdx;
-                if (s.subId == voiceSubId) defaultVoiceSlot = slotIdx;
-                activeSimCount++;
-
-                TelephonyManager subTm = tm.createForSubscriptionId(s.subId);
-                s.networkTech = readLegacyNetworkTech(subTm);
-                registerTelephonyCallbackLocked(subTm, slotIdx, s.subId, sessionGen);
+            }
+            for (int i = 0; i < MAX_SIMS; i++) {
+                if (!seen[i] && prevPresent[i]) {
+                    membershipChanged = true;
+                    SlotState s = slots[i];
+                    s.subId = SubscriptionManager.INVALID_SUBSCRIPTION_ID;
+                    s.present = false;
+                    s.simState = SIM_ABSENT;
+                    s.signalLevel = 0;
+                    s.networkTech = TECH_NONE;
+                    s.serviceState = SERVICE_OUT_OF_SERVICE;
+                    s.roaming = false;
+                    s.isDataSim = false;
+                    s.dbm = 0;
+                    s.carrier = "";
+                }
+            }
+            if (membershipChanged || defaultsChanged) {
+                clearCallbacksLocked(tm);
+                for (int i = 0; i < MAX_SIMS; i++) {
+                    if (!slots[i].present) continue;
+                    TelephonyManager subTm = tm.createForSubscriptionId(slots[i].subId);
+                    if (slots[i].networkTech == TECH_NONE) {
+                        slots[i].networkTech = readLegacyNetworkTech(subTm);
+                    }
+                    registerTelephonyCallbackLocked(subTm, i, slots[i].subId, sessionGen);
+                }
             }
         }
     }
@@ -639,10 +693,10 @@ final class CellularLink {
     }
 
     static byte mapNetworkTech(int networkType, int overrideType) {
+        if (networkType == NETWORK_TYPE_NR) return TECH_5G;
         if (Build.VERSION.SDK_INT >= 30) {
             if (overrideType == TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_NSA
-                    || overrideType == TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_ADVANCED
-                    || networkType == TelephonyManager.NETWORK_TYPE_NR) {
+                    || overrideType == TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_ADVANCED) {
                 return TECH_5G;
             }
             if (overrideType == TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_LTE_CA
@@ -680,6 +734,17 @@ final class CellularLink {
         int end = MAX_CARRIER_BYTES - 1;
         while (end > 0 && (utf8[end] & 0xC0) == 0x80) end--;
         return new String(Arrays.copyOf(utf8, end), StandardCharsets.UTF_8);
+    }
+
+    private void publishEmpty() {
+        ByteBuffer buf = ByteBuffer.allocate(RECORD_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(MAGIC);
+        buf.putInt(VERSION);
+        buf.putInt(0);   // flags
+        buf.putInt(0);   // activeSimCount
+        buf.putInt(-1);  // defaultDataSlot
+        buf.putInt(-1);  // defaultVoiceSlot
+        BatteryLink.post(app, buf.array());
     }
 
     private void publish() {

@@ -87,13 +87,15 @@ static BOOL g_has_state = NO;
 static dispatch_queue_t g_raw_xpc_queue = nil;
 static NSMutableArray* g_raw_signal_peers = nil;
 
+static int default_slot_index(const struct Report* r) {
+  int ds = r->default_data_slot;
+  if (ds >= 0 && ds < 2 && r->slots[ds].present) return ds;
+  return r->slots[0].present ? 0 : (r->slots[1].present ? 1 : 0);
+}
+
 static xpc_object_t make_signal_event(const struct Value* v) {
   if (!v) return NULL;
-  int ds = v->report.default_data_slot;
-  if (ds < 0 || ds >= 2 || !v->report.slots[ds].present) {
-    ds = v->report.slots[0].present ? 0 : (v->report.slots[1].present ? 1 : 0);
-  }
-  const struct SimSlot* s = &v->report.slots[ds];
+  const struct SimSlot* s = &v->report.slots[default_slot_index(&v->report)];
   BOOL airplane = (v->report.flags & kFlagAirplaneMode) != 0;
   BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
   int bars = inService ? (int)s->signal_level : 0;
@@ -328,11 +330,13 @@ static id make_active_contexts(const struct Report* r) {
   return obj;
 }
 
-static id make_signal_strength(const struct SimSlot* s) {
+static id make_signal_strength(const struct SimSlot* s, const struct Report* r) {
   Class cls = NSClassFromString(@"CTSignalStrengthInfo");
   if (!cls) return nil;
   id obj = [[cls alloc] init];
-  int bars = (s->present && s->service_state == kServiceInService) ? (int)s->signal_level : 0;
+  BOOL airplane = r && (r->flags & kFlagAirplaneMode) != 0;
+  int bars = (s->present && s->service_state == kServiceInService && !airplane)
+                 ? (int)s->signal_level : 0;
   if (bars < 0) bars = 0;
   if (bars > 4) bars = 4;
   safe_kvc(obj, @(bars), @"bars");
@@ -485,7 +489,7 @@ static Protocol* find_delegate_protocol(void) {
     }
     if ([sels containsObject:@"signalStrengthChanged:info:"]) {
       SEL s = NSSelectorFromString(@"signalStrengthChanged:info:");
-      id info = make_signal_strength(slot);
+      id info = make_signal_strength(slot, &v.report);
       if (info && [proxy respondsToSelector:s])
         ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, info);
     }
@@ -584,7 +588,7 @@ static Protocol* find_delegate_protocol(void) {
     return;
   }
   NSInteger idx = slot_index_from_context(ctx);
-  if (completion) completion(make_signal_strength(&v.report.slots[idx]), nil);
+  if (completion) completion(make_signal_strength(&v.report.slots[idx], &v.report), nil);
 }
 
 - (void)getDataStatus:(id)ctx completion:(void (^)(id status, NSError* error))completion {
@@ -653,7 +657,7 @@ static Protocol* find_delegate_protocol(void) {
 
   if ([clsName isEqualToString:@"CTXPCGetSignalStrengthInfoRequest"]) {
     id resp = make_response(@"CTXPCGetSignalStrengthInfoResponse", @"initWithSignalStrengthInfo:",
-                            make_signal_strength(s));
+                            make_signal_strength(s, &v.report));
     if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
     return;
   }
@@ -912,7 +916,7 @@ static void start_raw_xpc_listener(void) {
       }
       if (!reply) return;
       if (have && reqName) {
-        const struct SimSlot* s = &v.report.slots[(v.report.default_data_slot == 1) ? 1 : 0];
+        const struct SimSlot* s = &v.report.slots[default_slot_index(&v.report)];
         BOOL airplane = (v.report.flags & kFlagAirplaneMode) != 0;
         BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
         BOOL dataOn = (v.report.flags & kFlagMobileDataEnabled) != 0;

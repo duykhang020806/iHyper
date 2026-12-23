@@ -189,6 +189,9 @@ public final class SettingsActivity extends Activity {
         }
         if (lanDetail != null) lanDetail.setText(lanSummary());
         if (locationDetail != null) locationDetail.setText(locationSummary());
+        if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE) {
+            CellularLink.onPermissionChanged(this);
+        }
         // An async operation started by another instance may have finished while this one
         // was covered (or may finish while this one is active). Adopt state and deliver any
         // one-time result once on this resumed page.
@@ -540,6 +543,11 @@ public final class SettingsActivity extends Activity {
         if (request == REQUEST_LAN && results.length > 0) {
             getSharedPreferences("panel", MODE_PRIVATE).edit().putBoolean("lanAsked", true).apply();
             if (lanDetail != null) lanDetail.setText(lanSummary());
+        } else if (request == CellularLink.REQUEST) {
+            boolean granted = results.length > 0 &&
+                    results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            CellularLink.setEnabled(this, granted);
+            render();
         } else if (request == MicLink.REQUEST) {
             boolean granted = results.length > 0 &&
                     results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
@@ -1255,6 +1263,11 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.location_access,
                         "location gps permission 位置 定位 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
+                if (Device.current(this) == Device.PHONE && CellularLink.supported(this)) {
+                    indexSetting(R.string.settings_cellular_status,
+                            "cellular signal dual sim carrier mobile data phone permission 蜂窝 信号 双卡 运营商 权限",
+                            Page.HARDWARE, R.drawable.ic_ui_home_hardware, blue);
+                }
             }
             if (Build.VERSION.SDK_INT >= 37) {
                 indexSetting(R.string.net_lan,
@@ -1857,6 +1870,25 @@ public final class SettingsActivity extends Activity {
         if (current.ios())
             locationDetail = row(g, getString(R.string.location_access), getString(locationSummary()),
                     v -> appPermissions());
+        if (current == Device.PHONE && CellularLink.supported(this)) {
+            boolean cellOn = CellularLink.enabled(this) && CellularLink.hasReadPhoneState(this);
+            ui.switchRow(g, getString(R.string.settings_cellular_status),
+                    getString(cellOn ? R.string.settings_cellular_status_on : R.string.settings_cellular_status_off),
+                    cellOn,
+                    (button, checked) -> {
+                        if (!checked) {
+                            CellularLink.setEnabled(this, false);
+                            render();
+                        } else if (CellularLink.hasReadPhoneState(this)) {
+                            CellularLink.setEnabled(this, true);
+                            render();
+                        } else {
+                            requestPermissions(new String[]{android.Manifest.permission.READ_PHONE_STATE},
+                                    CellularLink.REQUEST);
+                        }
+                    });
+            ui.footer(g, getString(R.string.settings_cellular_status_help));
+        }
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());
         }

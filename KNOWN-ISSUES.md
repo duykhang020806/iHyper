@@ -67,7 +67,10 @@ in [its notes](https://github.com/tiann/iDroid/releases/tag/v0.5).
 Still open in v0.5 and on `main`:
 
 - **No cellular service.** iOS has no cellular modem. It can still use Android's
-  Internet connection (#96). Try loading a page in Safari.
+  Internet connection (#96): try loading a page in Safari. On iPhone guests, enabling the
+  optional **Cellular status** toggle in Settings → Hardware and permissions (off by default)
+  mirrors Android's live signal bars, carrier name, network type, and mobile data state into
+  iOS's Status Bar and Control Center; cellular controls remain read-only.
 - **No network in some apps, or in all of iOS**: #210.
 - **Photos draws a photo black at full size** (its thumbnail draws): #193.
 - **A large Unity game (星布谷地, `PetitPlanet`) opens, shows its notice and logs in, then cannot
