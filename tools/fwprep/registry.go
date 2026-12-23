@@ -92,32 +92,37 @@ func (n *dtNode) prop(name string) ([]byte, bool) {
 	return nil, false
 }
 
+const maxDTDepth = 64
+
 func parseDT(b []byte) (*dtNode, error) {
-	var node func(off int) (*dtNode, int, error)
-	node = func(off int) (*dtNode, int, error) {
-		if off+8 > len(b) {
+	var node func(off, depth int) (*dtNode, int, error)
+	node = func(off, depth int) (*dtNode, int, error) {
+		if depth > maxDTDepth {
+			return nil, 0, fmt.Errorf("device tree too deep")
+		}
+		if off < 0 || len(b)-off < 8 {
 			return nil, 0, fmt.Errorf("short device tree")
 		}
-		nprops, nchildren := int(le.Uint32(b[off:])), int(le.Uint32(b[off+4:]))
+		nprops, nchildren := le.Uint32(b[off:]), le.Uint32(b[off+4:])
 		off += 8
 		n := &dtNode{}
-		for i := 0; i < nprops; i++ {
-			if off+36 > len(b) {
+		for i := uint32(0); i < nprops; i++ {
+			if len(b)-off < 36 {
 				return nil, 0, fmt.Errorf("short device tree")
 			}
 			name := string(bytes.SplitN(b[off:off+32], []byte{0}, 2)[0])
 			length := le.Uint32(b[off+32:])
 			placeholder := length&0x80000000 != 0
 			length &= 0x7FFFFFFF
-			padded := (length + 3) &^ 3
-			if off+36+int(padded) > len(b) {
+			padded := (uint64(length) + 3) &^ 3
+			if padded > uint64(len(b)-off-36) {
 				return nil, 0, fmt.Errorf("short device tree")
 			}
 			n.props = append(n.props, dtProp{name, b[off+36 : off+36+int(length)], placeholder})
 			off += 36 + int(padded)
 		}
-		for i := 0; i < nchildren; i++ {
-			c, next, err := node(off)
+		for i := uint32(0); i < nchildren; i++ {
+			c, next, err := node(off, depth+1)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -126,7 +131,7 @@ func parseDT(b []byte) (*dtNode, error) {
 		}
 		return n, off, nil
 	}
-	n, _, err := node(0)
+	n, _, err := node(0, 0)
 	return n, err
 }
 
