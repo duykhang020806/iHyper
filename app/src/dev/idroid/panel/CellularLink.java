@@ -29,7 +29,6 @@ import android.util.Log;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,7 +46,7 @@ final class CellularLink {
     static final int MAGIC = 0x4c434449;  // 'IDCL'
     static final int VERSION = 1;
     static final int MAX_SIMS = 2;
-    static final int MAX_CARRIER_BYTES = 64;
+    static final int MAX_CARRIER_BYTES = CellularMapping.MAX_CARRIER_BYTES;
     static final int RECORD_BYTES = 4 + 24 + MAX_SIMS * 80;  // 188 bytes
 
     // Report::flags bits (matching kernel/cellular.h).
@@ -58,14 +57,9 @@ final class CellularLink {
     static final int FLAG_WIFI_ACTIVE = 1 << 4;
 
     static final byte SIM_UNKNOWN = 0, SIM_ABSENT = 1, SIM_READY = 2;
-    static final byte TECH_NONE = 0, TECH_2G = 1, TECH_3G = 2, TECH_4G = 3, TECH_5G = 4;
+    static final byte TECH_NONE = CellularMapping.TECH_NONE;
     static final byte SERVICE_IN_SERVICE = 0, SERVICE_OUT_OF_SERVICE = 1;
     static final byte SERVICE_EMERGENCY_ONLY = 2, SERVICE_POWER_OFF = 3;
-
-    // Android network/override constants (kept literal so mapping is testable across API levels).
-    static final int NETWORK_TYPE_EHRPD = 14, NETWORK_TYPE_IWLAN = 18, NETWORK_TYPE_NR = 20;
-    static final int OVERRIDE_LTE_CA = 1, OVERRIDE_LTE_ADV_PRO = 2;
-    static final int OVERRIDE_NR_NSA = 3, OVERRIDE_NR_NSA_MMWAVE = 4, OVERRIDE_NR_ADVANCED = 5;
 
     private static CellularLink instance;
 
@@ -520,48 +514,11 @@ final class CellularLink {
     }
 
     static byte mapNetworkTech(int networkType, int overrideType, int sdkInt) {
-        if (networkType == NETWORK_TYPE_NR) return TECH_5G;
-        if (networkType == NETWORK_TYPE_IWLAN) return TECH_NONE;
-        if (sdkInt >= 30) {
-            if (overrideType == OVERRIDE_NR_NSA || overrideType == OVERRIDE_NR_NSA_MMWAVE
-                    || overrideType == OVERRIDE_NR_ADVANCED) {
-                return TECH_5G;
-            }
-            if (overrideType == OVERRIDE_LTE_CA || overrideType == OVERRIDE_LTE_ADV_PRO) {
-                return TECH_4G;
-            }
-        }
-        switch (networkType) {
-            case TelephonyManager.NETWORK_TYPE_LTE:
-                return TECH_4G;
-            case TelephonyManager.NETWORK_TYPE_UMTS:
-            case TelephonyManager.NETWORK_TYPE_HSDPA:
-            case TelephonyManager.NETWORK_TYPE_HSUPA:
-            case TelephonyManager.NETWORK_TYPE_HSPA:
-            case TelephonyManager.NETWORK_TYPE_HSPAP:
-            case TelephonyManager.NETWORK_TYPE_EVDO_0:
-            case TelephonyManager.NETWORK_TYPE_EVDO_A:
-            case TelephonyManager.NETWORK_TYPE_EVDO_B:
-            case NETWORK_TYPE_EHRPD:
-                return TECH_3G;
-            case TelephonyManager.NETWORK_TYPE_GPRS:
-            case TelephonyManager.NETWORK_TYPE_EDGE:
-            case TelephonyManager.NETWORK_TYPE_CDMA:
-            case TelephonyManager.NETWORK_TYPE_1xRTT:
-                return TECH_2G;
-            default:
-                return TECH_NONE;
-        }
+        return CellularMapping.mapNetworkTech(networkType, overrideType, sdkInt);
     }
 
     static String sanitizeCarrier(String raw) {
-        if (raw == null) return "";
-        String trimmed = raw.trim();
-        byte[] utf8 = trimmed.getBytes(StandardCharsets.UTF_8);
-        if (utf8.length < MAX_CARRIER_BYTES) return trimmed;
-        int end = MAX_CARRIER_BYTES - 1;
-        while (end > 0 && (utf8[end] & 0xC0) == 0x80) end--;
-        return new String(Arrays.copyOf(utf8, end), StandardCharsets.UTF_8);
+        return CellularMapping.sanitizeCarrier(raw);
     }
 
     private static ByteBuffer reportHeader(int flags, int count, int dataSlot, int voiceSlot) {
