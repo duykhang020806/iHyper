@@ -79,6 +79,13 @@ final class GuestFiles {
             Log.w(TAG, "CarPlay disabled for this boot: the display encoder could not be installed");
             CarPlay.stop();
         }
+        if (device == Device.PHONE) {
+            copyCached(c, "assets/daemons-phone/", new File(root, "usr/libexec"));
+        } else {
+            // Remove stale phone-only cellular files so fwprep unregisters the job on iPad.
+            new File(root, "usr/libexec/idroid-cellular").delete();
+            new File(root, "usr/libexec/idroid-cellular-compat.dylib").delete();
+        }
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         appCryptex(c, root, device);
         // With the launch daemons of the bootstrap's packages where that setting is on: a
