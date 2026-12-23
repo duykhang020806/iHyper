@@ -49,7 +49,9 @@ public final class SendActivity extends Activity {
             if (u != null) files.add(u);
         } else if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
             ArrayList<Uri> us = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-            if (us != null) files.addAll(us);
+            if (us != null) {
+                for (Uri u : us) if (u != null) files.add(u);
+            }
         }
         if (files.isEmpty()) {
             finish();
@@ -79,6 +81,7 @@ public final class SendActivity extends Activity {
     }
 
     private boolean copy(Uri u, File dir) {
+        if (u == null) return false;
         String name = Installer.displayName(this, u);
         if (name == null || name.isEmpty()) name = u.getLastPathSegment();
         if (name == null || name.isEmpty()) name = "file";
@@ -93,7 +96,7 @@ public final class SendActivity extends Activity {
             if (in == null) throw new IOException("no stream");
             byte[] buf = new byte[1 << 16];
             for (int r; (r = in.read(buf)) > 0; ) out.write(buf, 0, r);
-        } catch (IOException | SecurityException e) {
+        } catch (IOException | SecurityException | IllegalArgumentException e) {
             f.delete();
             return false;
         }
