@@ -80,7 +80,16 @@ final class GuestFiles {
             CarPlay.stop();
         }
         if (device == Device.PHONE) {
-            copyCached(c, "assets/daemons-phone/", new File(root, "usr/libexec"));
+            // Clear any persisted status bar overrides so stale cellular state never returns.
+            CellularLink.clearOverridesArchive(root);
+            // Remove any legacy SpringBoard adapter left by earlier builds.
+            new File(root, "usr/libexec/idroid-cellular-compat.dylib").delete();
+            if (CellularLink.enabled(c)) {
+                copyCached(c, "assets/daemons-phone/", new File(root, "usr/libexec"));
+            } else {
+                // Keep stock iOS behavior when the opt-in Cellular setting is off.
+                new File(root, "usr/libexec/idroid-cellular").delete();
+            }
         } else {
             // Remove stale phone-only cellular files so fwprep unregisters the job on iPad.
             new File(root, "usr/libexec/idroid-cellular").delete();

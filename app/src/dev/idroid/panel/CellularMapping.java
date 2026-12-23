@@ -62,6 +62,11 @@ final class CellularMapping {
         }
     }
 
+    static byte resolveNetworkTech(int networkType, boolean hasDisplayInfo, int displayOverride, int sdkInt) {
+        int effectiveOverride = (hasDisplayInfo && networkType == NETWORK_TYPE_LTE) ? displayOverride : 0;
+        return mapNetworkTech(networkType, effectiveOverride, sdkInt);
+    }
+
     static String sanitizeCarrier(String raw) {
         if (raw == null) return "";
         String trimmed = raw.trim();

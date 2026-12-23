@@ -858,18 +858,14 @@ func cellularJob() map[string]any {
 		"Label":            "dev.idroid.cellular",
 		"ProgramArguments": []any{"/usr/libexec/idroid-cellular"},
 		"UserName":         "root",
-		"MachServices": map[string]any{
-			"com.apple.commcenter.coretelephony.xpc": true,
-			"com.apple.commcenter.xpc":               true,
-		},
-		"RunAtLoad":   true,
-		"KeepAlive":   map[string]any{"SuccessfulExit": false},
-		"ProcessType": "Background",
+		"RunAtLoad":        true,
+		"KeepAlive":        map[string]any{"SuccessfulExit": false},
+		"ProcessType":      "Background",
 	}
 }
 
 // Bump whenever installerJob, locationJob, cellularJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v2"
+const ownJobsStampVersion = "own-v3"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))

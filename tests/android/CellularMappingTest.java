@@ -38,6 +38,12 @@ public final class CellularMappingTest {
         check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_UMTS, 0, 26) == CellularMapping.TECH_3G, "UMTS -> 3G");
         check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_EDGE, 0, 26) == CellularMapping.TECH_2G, "EDGE -> 2G");
         check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_GPRS, 0, 26) == CellularMapping.TECH_2G, "GPRS -> 2G");
+        // Android 11 (API 30) legacy callback ordering preserves display override on LTE only.
+        check(CellularMapping.resolveNetworkTech(CellularMapping.NETWORK_TYPE_LTE, true, CellularMapping.OVERRIDE_NR_NSA, 30) == CellularMapping.TECH_5G, "API 30 LTE callback keeps NR_NSA override");
+        check(CellularMapping.resolveNetworkTech(CellularMapping.NETWORK_TYPE_LTE, true, CellularMapping.OVERRIDE_NR_ADVANCED, 30) == CellularMapping.TECH_5G, "API 30 LTE callback keeps NR_ADVANCED override");
+        check(CellularMapping.resolveNetworkTech(CellularMapping.NETWORK_TYPE_LTE, false, CellularMapping.OVERRIDE_NR_NSA, 30) == CellularMapping.TECH_4G, "API 30 without hasDisplayInfo uses LTE");
+        check(CellularMapping.resolveNetworkTech(CellularMapping.NETWORK_TYPE_UMTS, true, CellularMapping.OVERRIDE_NR_NSA, 30) == CellularMapping.TECH_3G, "API 30 UMTS ignores stale LTE override");
+        check(CellularMapping.resolveNetworkTech(CellularMapping.NETWORK_TYPE_IWLAN, true, CellularMapping.OVERRIDE_NR_NSA, 30) == CellularMapping.TECH_NONE, "API 30 IWLAN ignores stale LTE override");
         // Carrier sanitization + UTF-8 multibyte truncation boundary safety.
         check(CellularMapping.sanitizeCarrier(null).isEmpty(), "null carrier -> empty");
         check("Viettel".equals(CellularMapping.sanitizeCarrier("  Viettel  ")), "trimmed carrier");
@@ -45,6 +51,6 @@ public final class CellularMappingTest {
         byte[] out = CellularMapping.sanitizeCarrier(viet).getBytes(StandardCharsets.UTF_8);
         check(out.length < CellularMapping.MAX_CARRIER_BYTES, "UTF-8 carrier truncated below 64 bytes");
         check(!CellularMapping.sanitizeCarrier(viet).contains("\uFFFD"), "no broken UTF-8 replacement char");
-        System.out.println("CellularMappingTest: 18/18 passed");
+        System.out.println("CellularMappingTest: 23/23 passed");
     }
 }

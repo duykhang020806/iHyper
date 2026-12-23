@@ -1475,10 +1475,7 @@ public final class MainActivity extends Activity {
                 LocationLink.start(this);
             else if (Device.current(this) == Device.MAC)
                 WifiLink.refresh();
-        } else if (request == CellularLink.REQUEST) {
-            if (Device.current(this) == Device.PHONE) CellularLink.onPermissionChanged(this);
-        }
-        else if (request == BluetoothPower.PERMISSION)
+        } else if (request == BluetoothPower.PERMISSION)
             bluetooth.permissionResult(results.length > 0);
         else if (request == BluetoothPairing.PERMISSION)
             bluetooth.pairing.permissionResult(results.length > 0

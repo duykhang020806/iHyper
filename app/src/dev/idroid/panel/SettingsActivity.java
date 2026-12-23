@@ -548,6 +548,19 @@ public final class SettingsActivity extends Activity {
                     results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
             CellularLink.setEnabled(this, granted);
             render();
+            if (!granted && results.length > 0 && !isFinishing() && !isDestroyed()
+                    && !shouldShowRequestPermissionRationale(android.Manifest.permission.READ_PHONE_STATE)) {
+                Dialogs.builder(this).setTitle(R.string.settings_cellular_status).setMessage(R.string.settings_cellular_denied)
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(R.string.settings_title, (dialog, which) -> {
+                            try {
+                                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        android.net.Uri.fromParts("package", getPackageName(), null)));
+                            } catch (ActivityNotFoundException e) {
+                                openSettingsAction(Settings.ACTION_SETTINGS);
+                            }
+                        }).show();
+            }
         } else if (request == MicLink.REQUEST) {
             boolean granted = results.length > 0 &&
                     results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
@@ -1871,8 +1884,9 @@ public final class SettingsActivity extends Activity {
             locationDetail = row(g, getString(R.string.location_access), getString(locationSummary()),
                     v -> appPermissions());
         if (current == Device.PHONE && CellularLink.supported(this)) {
+            LinearLayout cell = group(null);
             boolean cellOn = CellularLink.enabled(this) && CellularLink.hasReadPhoneState(this);
-            ui.switchRow(g, getString(R.string.settings_cellular_status),
+            ui.switchRow(cell, getString(R.string.settings_cellular_status),
                     getString(cellOn ? R.string.settings_cellular_status_on : R.string.settings_cellular_status_off),
                     cellOn,
                     (button, checked) -> {
@@ -1887,7 +1901,7 @@ public final class SettingsActivity extends Activity {
                                     CellularLink.REQUEST);
                         }
                     });
-            ui.footer(g, getString(R.string.settings_cellular_status_help));
+            ui.footer(cell, getString(R.string.settings_cellular_status_help));
         }
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());

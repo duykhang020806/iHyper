@@ -26,6 +26,7 @@ import android.telephony.TelephonyDisplayInfo;
 import android.telephony.TelephonyManager;
 import android.util.Log;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -42,6 +43,7 @@ import java.util.concurrent.Executor;
 final class CellularLink {
     private static final String TAG = "iDroid";
     static final String ENABLED = "cellular-enabled";
+    static final String OVERRIDES_ARCHIVE = "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive";
     static final int REQUEST = 42;
     static final int MAGIC = 0x4c434449;  // 'IDCL'
     static final int VERSION = 1;
@@ -65,20 +67,20 @@ final class CellularLink {
 
     private static final class SlotState {
         int subId = SubscriptionManager.INVALID_SUBSCRIPTION_ID;
-        boolean present, roaming, isDataSim;
+        boolean present, roaming, isDataSim, hasDisplayInfo;
         byte simState = SIM_ABSENT, signalLevel, networkTech = TECH_NONE;
         byte serviceState = SERVICE_OUT_OF_SERVICE;
-        int dbm;
+        int dbm, displayOverride;
         String carrier = "";
 
         void reset(byte state) {
             subId = SubscriptionManager.INVALID_SUBSCRIPTION_ID;
-            present = roaming = isDataSim = false;
+            present = roaming = isDataSim = hasDisplayInfo = false;
             simState = state;
             signalLevel = 0;
             networkTech = TECH_NONE;
             serviceState = SERVICE_OUT_OF_SERVICE;
-            dbm = 0;
+            dbm = displayOverride = 0;
             carrier = "";
         }
     }
@@ -117,9 +119,21 @@ final class CellularLink {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    /** Deletes SpringBoard's persisted status bar overrides file so stale cellular state never returns. */
+    static void clearOverridesArchive(File root) {
+        if (root == null) return;
+        File archive = new File(root, OVERRIDES_ARCHIVE);
+        if (archive.isFile()) archive.delete();
+    }
+
     static synchronized void setEnabled(Context c, boolean on) {
         c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(ENABLED, on).apply();
-        if (on) start(c); else stop();
+        if (on) {
+            start(c);
+        } else {
+            stop();
+            clearOverridesArchive(new File(Device.PHONE.home(c), "root"));
+        }
     }
 
     static synchronized void start(Context c) {
@@ -135,7 +149,7 @@ final class CellularLink {
         if (instance != null) instance.shutdown();
     }
 
-    /** Refreshes an active session after permission changes; stops and clears if revoked/disabled. */
+    /** Restarts or refreshes monitoring after permission changes; stops and clears if revoked/disabled. */
     static void onPermissionChanged(Context c) {
         if (!enabled(c) || !hasReadPhoneState(c)) {
             stop();
@@ -143,10 +157,16 @@ final class CellularLink {
         }
         CellularLink link;
         synchronized (CellularLink.class) { link = instance; }
-        if (link == null) return;
+        if (link == null) {
+            start(c);
+            return;
+        }
         final int gen;
         synchronized (link.lock) {
-            if (!link.started) return;
+            if (!link.started) {
+                start(c);
+                return;
+            }
             gen = link.sessionGen;
         }
         link.executor.execute(() -> {
@@ -195,8 +215,9 @@ final class CellularLink {
             clearSlotsLocked(SIM_UNKNOWN);
             airplaneMode = mobileDataEnabled = cellularActive = wifiActive = false;
             lastDataSubId = lastVoiceSubId = SubscriptionManager.INVALID_SUBSCRIPTION_ID;
+            // Serialize with publish() so a retired session cannot overwrite the cleared report.
+            publishEmpty();
         }
-        publishEmpty();
         if (r != null) try { app.unregisterReceiver(r); } catch (RuntimeException ignored) {}
         if (nc != null) {
             ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
@@ -230,7 +251,7 @@ final class CellularLink {
         IntentFilter filter = new IntentFilter(Intent.ACTION_AIRPLANE_MODE_CHANGED);
         filter.addAction("android.intent.action.ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED");
         filter.addAction("android.intent.action.ACTION_DEFAULT_VOICE_SUBSCRIPTION_CHANGED");
-        if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
         else app.registerReceiver(receiver, filter);
     }
 
@@ -399,7 +420,7 @@ final class CellularLink {
                 for (int i = 0; i < MAX_SIMS; i++) {
                     if (!slots[i].present) continue;
                     TelephonyManager subTm = tm.createForSubscriptionId(slots[i].subId);
-                    if (slots[i].networkTech == TECH_NONE) slots[i].networkTech = readLegacyNetworkTech(subTm);
+                    if (slots[i].networkTech == TECH_NONE) slots[i].networkTech = readLegacyNetworkTech(subTm, slots[i]);
                     registerTelephonyCallbackLocked(subTm, i, slots[i].subId, sessionGen);
                 }
             }
@@ -407,12 +428,12 @@ final class CellularLink {
     }
 
     @SuppressWarnings("deprecation")
-    private byte readLegacyNetworkTech(TelephonyManager subTm) {
+    private byte readLegacyNetworkTech(TelephonyManager subTm, SlotState slot) {
         if (subTm == null || !hasReadPhoneState(app)) return TECH_NONE;
         try {
             int nt = subTm.getDataNetworkType();
             if (nt == TelephonyManager.NETWORK_TYPE_UNKNOWN) nt = subTm.getNetworkType();
-            return mapNetworkTech(nt, 0, Build.VERSION.SDK_INT);
+            return CellularMapping.resolveNetworkTech(nt, slot.hasDisplayInfo, slot.displayOverride, Build.VERSION.SDK_INT);
         } catch (RuntimeException ignored) {
             return TECH_NONE;
         }
@@ -462,7 +483,7 @@ final class CellularLink {
         @Override public void onServiceStateChanged(ServiceState s) { updateServiceState(slotIdx, s, gen, null); }
         @Override public void onDisplayInfoChanged(TelephonyDisplayInfo i) {
             if (i == null || slotIdx < 0 || slotIdx >= MAX_SIMS) return;
-            updateTech(slotIdx, mapNetworkTech(i.getNetworkType(), i.getOverrideNetworkType(), Build.VERSION.SDK_INT), gen);
+            updateDisplayInfo(slotIdx, i.getNetworkType(), i.getOverrideNetworkType(), gen);
         }
     }
 
@@ -476,19 +497,31 @@ final class CellularLink {
         @Override public void onSignalStrengthsChanged(SignalStrength s) { updateSignal(slotIdx, s, gen); }
         @Override public void onServiceStateChanged(ServiceState s) { updateServiceState(slotIdx, s, gen, subTm); }
         @Override public void onDataConnectionStateChanged(int state, int networkType) {
-            updateTech(slotIdx, mapNetworkTech(networkType, 0, Build.VERSION.SDK_INT), gen);
+            updateLegacyTech(slotIdx, networkType, gen);
         }
         @Override public void onDisplayInfoChanged(TelephonyDisplayInfo info) {
             if (info == null || slotIdx < 0 || slotIdx >= MAX_SIMS) return;
-            updateTech(slotIdx, mapNetworkTech(info.getNetworkType(), info.getOverrideNetworkType(), Build.VERSION.SDK_INT), gen);
+            updateDisplayInfo(slotIdx, info.getNetworkType(), info.getOverrideNetworkType(), gen);
         }
     }
 
-    private void updateTech(int idx, byte tech, int gen) {
+    private void updateDisplayInfo(int idx, int networkType, int overrideType, int gen) {
         if (idx < 0 || idx >= MAX_SIMS) return;
         synchronized (lock) {
             if (!started || sessionGen != gen) return;
-            slots[idx].networkTech = tech;
+            slots[idx].hasDisplayInfo = true;
+            slots[idx].displayOverride = overrideType;
+            slots[idx].networkTech = CellularMapping.resolveNetworkTech(networkType, true, overrideType, Build.VERSION.SDK_INT);
+        }
+        publish();
+    }
+
+    private void updateLegacyTech(int idx, int networkType, int gen) {
+        if (idx < 0 || idx >= MAX_SIMS) return;
+        synchronized (lock) {
+            if (!started || sessionGen != gen) return;
+            SlotState s = slots[idx];
+            s.networkTech = CellularMapping.resolveNetworkTech(networkType, s.hasDisplayInfo, s.displayOverride, Build.VERSION.SDK_INT);
         }
         publish();
     }
@@ -527,7 +560,7 @@ final class CellularLink {
             slots[idx].serviceState = svc;
             slots[idx].roaming = state.getRoaming();
             if (Build.VERSION.SDK_INT < 31 && subTm != null) {
-                slots[idx].networkTech = readLegacyNetworkTech(subTm);
+                slots[idx].networkTech = readLegacyNetworkTech(subTm, slots[idx]);
             }
         }
         publish();
@@ -572,7 +605,8 @@ final class CellularLink {
                 System.arraycopy(carrier, 0, padded, 0, len);
                 buf.put(padded);
             }
+            // Hold lock across BatteryLink.post so shutdown()'s empty report always wins.
+            BatteryLink.post(app, buf.array());
         }
-        BatteryLink.post(app, buf.array());
     }
 }

@@ -5,37 +5,34 @@ Verified against `tiann/iDroid` `upstream/main`:
 1. **`tools/fwprep/launchd.go`** disables `com.apple.CommCenter`, `com.apple.CommCenterMobileHelper`, and `com.apple.telephonyutilities.callservicesd`.
 2. **`tools/fwprep/registry.go`** drops the `baseband` device-tree node so `launchd` does not stall waiting for a physical Apple baseband.
 
-Without a `com.apple.commcenter.coretelephony.xpc` / `com.apple.commcenter.xpc` Mach service, `SpringBoard` and `ControlCenter` report no cellular service despite Android providing Internet access.
+Without cellular state published to SpringBoard, iPhone guests show no cellular signal bars or carrier names despite Android providing Internet access.
 
 ## 2. Implemented Architecture (iPhone-Only, Read-Only, Zero Sensitive IDs)
-- **Android Host (`app/src/dev/idroid/panel/CellularLink.java`, `SettingsActivity.java`, `app/res/values/cellular.xml`):**
+- **Android Host (`app/src/dev/idroid/panel/CellularLink.java`, `CellularMapping.java`, `SettingsActivity.java`, `app/res/values/cellular.xml`):**
   - Strictly **opt-in and off by default**: exposed as a **Cellular status** toggle under Settings → Hardware and permissions (indexed in Settings search) on `Device.PHONE && PackageManager.FEATURE_TELEPHONY` only.
-  - Requests `READ_PHONE_STATE` **only** when the user explicitly turns the toggle on — never automatically at application startup (so approximate-location pre-grants never affect the Phone prompt).
-  - Turning the toggle off or revoking `READ_PHONE_STATE` immediately stops all listeners, clears cached slot state, and publishes an empty unavailable `'IDCL'` report to clear stale bars in iOS.
-  - Tracks default data/voice subscription IDs independently of subscription membership, preserves existing slot readings when a subscription refreshes unchanged, and classifies `NETWORK_TYPE_NR` (`20`) as 5G starting at Android 10 (API 29).
-  - Lifecycle tied directly to `Kernel.java` alongside `WifiLink` (start on boot/reattach; stop on shutdown, device switch, deletion, unexpected exit, and `MainActivity` setup redirect). Stale callbacks from stopped sessions are discarded via `sessionGen` and `!started`.
-  - Event-driven via `SubscriptionManager.OnSubscriptionsChangedListener` (dispatched on the main `Looper` executor for API 30+), `TelephonyCallback` (API 31+, `SignalStrengthsListener` / `ServiceStateListener` / `DisplayInfoListener`), `PhoneStateListener` fallback (API 26–30, including `LISTEN_DATA_CONNECTION_STATE` and `getDataNetworkType()`/`getNetworkType()` mapping), `ConnectivityManager.NetworkCallback`, and `Intent.ACTION_AIRPLANE_MODE_CHANGED`.
-  - Guards `SignalStrength.getCellSignalStrengths()` with `Build.VERSION.SDK_INT >= 29`.
+  - Requests `READ_PHONE_STATE` **only** when the user explicitly turns the toggle on — never automatically at application startup.
+  - When permanently denied, offers a dialog opening Android's app settings page (`Settings.ACTION_APPLICATION_DETAILS_SETTINGS`).
+  - Turning the toggle off or revoking `READ_PHONE_STATE` immediately stops all listeners, clears cached slot state, deletes `StatusBarOverrides.archive` (when turning off), and publishes an empty unavailable `'IDCL'` report to clear stale bars.
+  - If `READ_PHONE_STATE` is revoked and later granted again in Android Settings while the toggle preference remains on, `onPermissionChanged()` restarts monitoring.
+  - Uses `Context.RECEIVER_EXPORTED` on API 33+ for default data/voice subscription broadcasts (which originate from the phone process, not the system UID).
+  - Preserves Android 11 (API 30) 5G display overrides across legacy `onDataConnectionStateChanged` and `updateServiceState` callbacks via per-slot `hasDisplayInfo` + `displayOverride`.
+  - Serializes `publish()` and `shutdown()` clear under the same lock so a retired session cannot overwrite the cleared state.
+  - Event-driven via `SubscriptionManager.OnSubscriptionsChangedListener` (dispatched on the main `Looper` executor for API 30+), `TelephonyCallback` (API 31+), `PhoneStateListener` fallback (API 26–30), `ConnectivityManager.NetworkCallback`, and protected system broadcasts.
   - **Privacy boundary:** never reads IMSI, ICCID, IMEI, MSISDN/phone number, cell ID, or LAC/TAC.
   - Multiplexed onto the existing `battery.sock` Unix socket via `BatteryLink.post(app, record)` (`'IDCL'`, filtered to `Device.PHONE` only).
 - **`ikernel` (`kernel/cellular.{h,cpp}`, `kernel/hostlink.cpp`, `kernel/bsd_sysctl.cpp`):**
   - Fixed-size little-endian `'IDCL'` (`0x4c434449`) record: 4-byte magic + 184-byte `Report` (`SimSlot[2]`, 80 bytes each).
   - Strict bounds validation (`valid_report()`) before publishing into `shm::alloc` shared state with generation counter + `shm::wake_all`.
   - Exposes read-only `net.idroid.cellular` and blocking `net.idroid.cellular.wait` (`ENOENT` outside `identity::phone()`, `EPERM` when `euid != 0`).
-  - `wait_for_change()` samples `wake` before checking `generation` in a finite `CLOCK_BOOTTIME` deadline loop (matching `kernel/sensors.cpp`) so concurrent updates cannot be missed.
-- **Guest Daemon (`guest/cellular/idroid-cellular.m`, `tools/fwprep/launchd.go`):**
-  - Read-only `CoreTelephony` XPC compatibility daemon serving `com.apple.commcenter.coretelephony.xpc` (NSXPC) and `com.apple.commcenter.xpc` (raw XPC).
-  - Blocks in `net.idroid.cellular.wait` (0% idle CPU) and pushes live updates to both NSXPC clients (`CoreTelephonyClientDelegateProxyInterface`) and registered raw `kCTEventIndicatorSignalStrength` subscribers (removed on peer disconnect/error).
-  - Unset default voice slot (`-1`) returns `nil` consistently across `CTXPCGetDefaultVoiceRequest` and `getUserDefaultVoiceSubscriptionContext`.
-  - `make_signal_strength()` honors airplane mode (reporting `0` bars consistently with raw XPC); context-free raw XPC queries pick the default data slot if present, else the first present slot.
-  - Unsupported CoreTelephony requests with explicit typed handlers (including `setAssertionForConnectionType:enable:completion:`, `v16@?0@8`) return `ENOTSUP` / `NO` / `nil`; unknown reply-bearing selectors invalidate the `NSXPCConnection` cleanly via `protocol_signature_for_selector()` (without guessing `NSError*` positions).
-  - Private `CoreTelephony` interface names and raw indicator keys (`kCTEventIndicatorSignalStrength`, `kCTIndicatorsGradedSignalStrength`, `kCTIndicatorsSignalStrengthDisplayValue`, `kCTIndicatorsSignalStrengthMaxDisplayValue`, `kCTIndicatorsRawSignalStrength`) were observed on iOS 27.2.1 (`24B156`).
-- **SpringBoard Adapter (`guest/cellular/CellularCompat.m`, `kernel/proc.cpp`):**
-  - Loaded **only** into iPhone `SpringBoard.app` via `DYLD_INSERT_LIBRARIES`.
-  - Derives `STTelephonyStateProvider.isDualSIMEnabled` from live `_slot1SubscriptionContext` / `_slot2SubscriptionContext`, syncs `_cachedDualSIMEnabled`, and clears `_cachedRadioModuleDead` / suppression flags so SpringBoard renders real bars instead of `SOS`.
-  - Leaves Control Center layout, `CCUIStatusBar`, scrolling, clipping, and animations completely stock.
+- **Guest Daemon (`guest/cellular/idroid-cellular.m`, `tools/fwprep/launchd.go`, `app/src/dev/idroid/panel/GuestFiles.java`):**
+  - Installed **only** on `Device.PHONE` when the Cellular setting is enabled; removed when disabled so stock upstream iOS behavior is completely unchanged (no SOS, Searching, or dots).
+  - Deletes `/var/mobile/Library/SpringBoard/StatusBarOverrides.archive` before every iOS startup and when disabling the setting so stale overrides cannot persist across restarts.
+  - Uses iOS's native `STStatusBarOverridesStatusDomainPublisher` (`SystemStatus.framework`) with entitlement `com.apple.systemstatus.publisher.domains` = `["status-bar-overrides"]`.
+  - Populates `cellularEntry` and `secondaryCellularEntry` with `STStatusBarDataCellularEntry` (`status = 5`, signal bars in `displayValue`, carrier name in `string`, network technology in `type`: `11` for `5G+` and `6` for `LTE` verified on Pixel 6; 2G/3G values pending device verification).
+  - Blocks in `net.idroid.cellular.wait` (0% idle CPU) and publishes live updates without replacing CommCenter, patching CoreTelephony, modifying `MobileGestalt`, injecting into `SpringBoard`, or touching `kernel/proc.cpp`.
 
 ## 3. Scope & Remaining Limitations
 - **Read-only only:** no voice calling, emergency calling, SMS, Personal Hotspot, satellite, or mobile-data/default-SIM write controls.
-- **`Settings → Cellular` excluded:** `Preferences.app` and `MobileGestalt` are untouched; the subpage currently freezes `Preferences.app` on a separate experimental branch.
-- **Consolidation:** Incorporates the opt-in Settings UX and `KNOWN-ISSUES.md` / `docs/building.md` updates from `#4457` (by `@barnabe-jouanard`), keeping a single cellular bridge (`'IDCL'` over `battery.sock`) and single CommCenter daemon with simultaneous Dual-SIM support.
+- **Control Center Cellular button:** stays grey, matching upstream `main` (accepted by the maintainer).
+- **`Settings → Cellular`:** excluded; `Preferences.app` and `MobileGestalt` are untouched.
+- **Live publishing validation:** archive-based rendering was verified on Pixel 6 by `@tiann`; live publishing from `idroid-cellular` via `STStatusBarOverridesStatusDomainPublisher` must be verified on a physical device.

@@ -647,26 +647,6 @@ int guest_env(const char* gpath, const char** out) {
     if (path::resolve("/usr/libexec/idroid-sensors.dylib", true, host) == 0 && access(host, R_OK) == 0)
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-sensors.dylib";
   }
-  // Read-only cellular status-bar adapter for SpringBoard only.
-  // Preferences.app is intentionally excluded until Settings -> Cellular is ready.
-  // Preserve iDroid's own SpringBoard adapters; leave explicit developer overrides alone.
-  if (identity::phone() &&
-      std::string_view(gpath).ends_with("/CoreServices/SpringBoard.app/SpringBoard")) {
-    char host[path::kMax];
-    if (path::resolve("/usr/libexec/idroid-cellular-compat.dylib", true, host) == 0 && access(host, R_OK) == 0) {
-      int dyld = -1;
-      for (int i = 0; i < n; ++i) {
-        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) { dyld = i; break; }
-      }
-      if (dyld < 0) {
-        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-cellular-compat.dylib";
-      } else if (!strcmp(out[dyld], "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib")) {
-        out[dyld] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib:/usr/libexec/idroid-cellular-compat.dylib";
-      } else if (!strcmp(out[dyld], "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-sensors.dylib")) {
-        out[dyld] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-sensors.dylib:/usr/libexec/idroid-cellular-compat.dylib";
-      }
-    }
-  }
   return n;
 }
 
