@@ -33,6 +33,14 @@ class PanelArgumentsTest(unittest.TestCase):
         server.bind(("127.0.0.1", 0))
         server.listen(1)
         self.addCleanup(server.close)
+        connected = []
+        connect = panel.socket.create_connection
+
+        def track_connection(*args, **kwargs):
+            client = connect(*args, **kwargs)
+            connected.append(client)
+            self.addCleanup(client.close)
+            return client
 
         def accept():
             try:
@@ -42,10 +50,13 @@ class PanelArgumentsTest(unittest.TestCase):
             conn.close()
 
         threading.Thread(target=accept, daemon=True).start()
-        with patch.dict(os.environ, {"IDROID_PANEL_PORT": str(server.getsockname()[1])}):
+        with patch.dict(os.environ, {"IDROID_PANEL_PORT": str(server.getsockname()[1])}), \
+                patch.object(panel.socket, "create_connection", side_effect=track_connection):
             with self.assertRaises(SystemExit) as caught:
                 panel.main(["shot"])
         self.assertEqual(caught.exception.code, panel.__doc__)
+        self.assertEqual(len(connected), 1)
+        self.assertEqual(connected[0].fileno(), -1)
 
 
 if __name__ == "__main__":
