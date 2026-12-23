@@ -459,8 +459,10 @@ def make_handler(bridge: PanelBridge):
                 return
             try:
                 if self.path == "/api/touch":
-                    phase = int(control_number(data, "phase", 0, 0, 3))
-                    bridge.touch(phase, control_number(data, "x", 0.5, 0.0, 1.0),
+                    raw_phase = control_number(data, "phase", 0, 0, 3)
+                    if not isinstance(raw_phase, int):
+                        raise InvalidControl("phase must be an integer")
+                    bridge.touch(raw_phase, control_number(data, "x", 0.5, 0.0, 1.0),
                                  control_number(data, "y", 0.5, 0.0, 1.0))
                 elif self.path == "/api/key":
                     name = data.get("name", "")
