@@ -443,7 +443,15 @@ public final class IosFiles extends DocumentsProvider {
     @Override
     public void deleteDocument(String id) throws FileNotFoundException {
         if (IosFileTree.isRootId(id)) throw new FileNotFoundException("a root is not deleted");
-        if (!delete(file(id, true))) throw new FileNotFoundException("cannot delete " + id);
+        File target = file(id, true);
+        boolean mac = MAC_DOWNLOADS.equals(root(id));
+        String key = !mac && target.isFile() ? identity(target) : null;
+        if (!delete(target)) throw new FileNotFoundException("cannot delete " + id);
+        if (key != null) {
+            synchronized (WRITERS) {
+                PLACEHOLDERS.remove(key);
+            }
+        }
         changed(parent(id));
     }
 
