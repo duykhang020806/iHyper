@@ -218,6 +218,8 @@
     <string name="ipa_invalid_selection">선택한 항목을 읽을 수 없습니다. 로컬 IPA 파일을 선택하세요.</string>
     <string name="ipa_storage_full">IPA의 압축을 푸는 중에 저장공간이 가득 찼습니다. 공간을 확보한 뒤 다시 시도하세요.</string>
     <string name="ipa_phone_only">앱은 iPhone 또는 iPad에 설치합니다. 먼저 설정에서 둘 중 하나로 전환하세요.</string>
+    <string name="homeview_zoom_guest">두 손가락 제스처를 HomeView로 보내기</string>
+    <string name="homeview_zoom_panel">두 손가락으로 HomeView 화면 확대/축소</string>
     <string name="pad_zoom_guest">iPadOS에서 두 손가락 제스처 사용</string>
     <string name="pad_zoom_panel">두 손가락으로 iPad 화면 확대/축소</string>
     <string name="settings_pad_zoom">패널 확대</string>
@@ -233,6 +235,8 @@
     <string name="theme_system">시스템 설정 따르기</string>
     <string name="theme_light">라이트 모드</string>
     <string name="theme_dark">다크 모드</string>
+    <string name="settings_color_style">동적 색상</string>
+    <string name="settings_color_style_detail">기본 녹색 대신 배경화면 색상(Monet) 사용</string>
     <string name="settings_device">기기</string>
     <string name="settings_device_current">지금 실행 중</string>
     <string name="settings_device_switch">%1$s(으)로 전환할까요?</string>
@@ -285,6 +289,13 @@
     <string name="settings_turnip_ubwc">UBWC 켬</string>
     <string name="settings_turnip_sysmem">Sysmem 대체 모드</string>
     <string name="update_title_beta">베타 빌드 %1$s을(를) 사용할 수 있습니다 (현재 %2$s)</string>
+
+    <string name="settings_background_audio">백그라운드에서 재생</string>
+    <string name="settings_background_audio_detail">iDroid에서 나가거나 화면을 잠가도 iOS 오디오가 계속 재생됩니다. 알림이나 헤드셋에서 재생을 제어할 수 있습니다.</string>
+    <string name="media_play">재생</string>
+    <string name="media_pause">일시 정지</string>
+    <string name="media_next">다음</string>
+    <string name="media_previous">이전</string>
 
     <!-- Diagnostics, crashes and the running notification. -->
     <string name="diag_title">부팅 및 화면 진단</string>
