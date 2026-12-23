@@ -374,10 +374,8 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         visible = self;
         if (!Device.current(this).wifiBridge()) WifiLink.stop();
-        if (Device.current(this) != Device.PHONE) CellularLink.stop();
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             WifiLink.stop();
-            CellularLink.stop();
             startActivity(new android.content.Intent(this, SetupActivity.class));
             finish();
             return;
@@ -385,8 +383,6 @@ public final class MainActivity extends Activity {
         displayManager = getSystemService(DisplayManager.class);
         powerManager = getSystemService(android.os.PowerManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
-        if (Device.current(this) == Device.PHONE) CellularLink.start(this);  // read-only Dual-SIM state ('IDCL')
-        else CellularLink.stop();
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
@@ -1333,10 +1329,8 @@ public final class MainActivity extends Activity {
         else registerReceiver(ringerMode, ringer);
         if (external != null) external.start();
         if (Device.current(this) == Device.PHONE) motionLink = MotionLink.start(this);
-        if (Device.current(this).ios()) {
-            LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
-            if (Device.current(this) == Device.PHONE) CellularLink.onPermissionChanged(this);
-        }
+        if (Device.current(this).ios()) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
+        CellularLink.start(this);  // the same for the phone's SIM cards, where the user turned that on
         // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
         if (Device.current(this).ios()) SendToAndroid.start(this);
     }
@@ -1475,10 +1469,7 @@ public final class MainActivity extends Activity {
                 LocationLink.start(this);
             else if (Device.current(this) == Device.MAC)
                 WifiLink.refresh();
-        } else if (request == CellularLink.REQUEST) {
-            if (Device.current(this) == Device.PHONE) CellularLink.onPermissionChanged(this);
-        }
-        else if (request == BluetoothPower.PERMISSION)
+        } else if (request == BluetoothPower.PERMISSION)
             bluetooth.permissionResult(results.length > 0);
         else if (request == BluetoothPairing.PERMISSION)
             bluetooth.pairing.permissionResult(results.length > 0
@@ -1586,6 +1577,7 @@ public final class MainActivity extends Activity {
         volumeKeys.cancel();
         if (motionLink != null) { motionLink.release(); motionLink = null; }
         LocationLink.stop(this);
+        CellularLink.stop();
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         if (Build.VERSION.SDK_INT >= 29) unregisterThermalListener();
         lastDisplayRotationState = -1;

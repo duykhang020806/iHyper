@@ -5,70 +5,41 @@ package dev.idroid.panel;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
-/**
- * Pure Java cellular RAT mapping and carrier-name sanitization helpers shared
- * by CellularLink and JVM unit tests (no Android SDK dependency).
- */
+/** Android's names for a mobile network in iOS's terms (CellularLink, kernel/cellular.h). */
 final class CellularMapping {
-    static final int MAX_CARRIER_BYTES = 64;
+    static final int CARRIER_BYTES = 61;
 
-    static final byte TECH_NONE = 0, TECH_2G = 1, TECH_3G = 2, TECH_4G = 3, TECH_5G = 4;
+    private CellularMapping() {}
 
-    // Android TelephonyManager / TelephonyDisplayInfo constants (API 26–34).
-    static final int NETWORK_TYPE_GPRS = 1, NETWORK_TYPE_EDGE = 2, NETWORK_TYPE_UMTS = 3;
-    static final int NETWORK_TYPE_CDMA = 4, NETWORK_TYPE_EVDO_0 = 5, NETWORK_TYPE_EVDO_A = 6;
-    static final int NETWORK_TYPE_1XRTT = 7, NETWORK_TYPE_HSDPA = 8, NETWORK_TYPE_HSUPA = 9;
-    static final int NETWORK_TYPE_HSPA = 10, NETWORK_TYPE_EVDO_B = 12, NETWORK_TYPE_LTE = 13;
-    static final int NETWORK_TYPE_EHRPD = 14, NETWORK_TYPE_HSPAP = 15, NETWORK_TYPE_IWLAN = 18;
-    static final int NETWORK_TYPE_NR = 20;
-
-    static final int OVERRIDE_LTE_CA = 1, OVERRIDE_LTE_ADV_PRO = 2;
-    static final int OVERRIDE_NR_NSA = 3, OVERRIDE_NR_NSA_MMWAVE = 4, OVERRIDE_NR_ADVANCED = 5;
-
-    private CellularMapping() { }
-
-    static byte mapNetworkTech(int networkType, int overrideType, int sdkInt) {
-        if (networkType == NETWORK_TYPE_NR) return TECH_5G;
-        if (networkType == NETWORK_TYPE_IWLAN) return TECH_NONE;
-        if (sdkInt >= 30) {
-            if (overrideType == OVERRIDE_NR_NSA || overrideType == OVERRIDE_NR_NSA_MMWAVE
-                    || overrideType == OVERRIDE_NR_ADVANCED) {
-                return TECH_5G;
-            }
-            if (overrideType == OVERRIDE_LTE_CA || overrideType == OVERRIDE_LTE_ADV_PRO) {
-                return TECH_4G;
-            }
+    /**
+     * iOS's number for the network type (STStatusBarDataCellularEntry's), from Android's
+     * TelephonyManager.NETWORK_TYPE_* and TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_*.
+     */
+    static int type(int network, int override) {
+        if (network == 18) return 0;               // IWLAN: calls over Wi-Fi
+        switch (override) {
+            case 1: return 9;                      // LTE_CA: LTE+
+            case 2: return 7;                      // LTE_ADVANCED_PRO: 5GE
+            case 3: return 10;                     // NR_NSA: 5G
+            case 4: case 5: return 11;             // NR_NSA_MMWAVE, NR_ADVANCED: 5G+
         }
-        switch (networkType) {
-            case NETWORK_TYPE_LTE:
-                return TECH_4G;
-            case NETWORK_TYPE_UMTS:
-            case NETWORK_TYPE_HSDPA:
-            case NETWORK_TYPE_HSUPA:
-            case NETWORK_TYPE_HSPA:
-            case NETWORK_TYPE_HSPAP:
-            case NETWORK_TYPE_EVDO_0:
-            case NETWORK_TYPE_EVDO_A:
-            case NETWORK_TYPE_EVDO_B:
-            case NETWORK_TYPE_EHRPD:
-                return TECH_3G;
-            case NETWORK_TYPE_GPRS:
-            case NETWORK_TYPE_EDGE:
-            case NETWORK_TYPE_CDMA:
-            case NETWORK_TYPE_1XRTT:
-                return TECH_2G;
-            default:
-                return TECH_NONE;
+        switch (network) {
+            case 1: case 16: return 2;             // GPRS, GSM
+            case 2: return 3;                      // EDGE
+            case 4: case 7: return 1;              // CDMA, 1xRTT
+            case 3: case 5: case 6: case 8: case 9: case 10: case 12: case 14: case 15: case 17:
+                return 4;                          // UMTS, EVDO, HSPA, eHRPD, HSPA+, TD-SCDMA: 3G
+            case 13: return 6;                     // LTE
+            case 20: return 10;                    // NR: 5G
+            default: return 0;
         }
     }
 
-    static String sanitizeCarrier(String raw) {
-        if (raw == null) return "";
-        String trimmed = raw.trim();
-        byte[] utf8 = trimmed.getBytes(StandardCharsets.UTF_8);
-        if (utf8.length < MAX_CARRIER_BYTES) return trimmed;
-        int end = MAX_CARRIER_BYTES - 1;
-        while (end > 0 && (utf8[end] & 0xC0) == 0x80) end--;
-        return new String(Arrays.copyOf(utf8, end), StandardCharsets.UTF_8);
+    /** The carrier's name in UTF-8 with a NUL after it, cut between characters where it is too long. */
+    static byte[] carrier(String name) {
+        byte[] utf8 = name.trim().getBytes(StandardCharsets.UTF_8);
+        int end = Math.min(utf8.length, CARRIER_BYTES - 1);
+        while (end < utf8.length && end > 0 && (utf8[end] & 0xc0) == 0x80) end--;
+        return Arrays.copyOf(Arrays.copyOf(utf8, end), CARRIER_BYTES);
     }
 }

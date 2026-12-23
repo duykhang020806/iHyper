@@ -776,7 +776,6 @@ void* listen_main(void*) {
 
 constexpr uint32_t kBatteryMagic = 0x54424449;   // 'IDBT'
 constexpr uint32_t kLocationMagic = 0x434c4449;  // 'IDLC' (kernel/sensors.h)
-constexpr uint32_t kCellularMagic = cellular::kMagic;  // 'IDCL' (kernel/cellular.h)
 std::mutex g_battery_fds_lock;
 int g_battery_listener = -1;
 int g_battery_client = -1;
@@ -832,7 +831,7 @@ void* battery_main(void*) {
         if (need == 4) {
           if (magic == kBatteryMagic) need += sizeof(battery::Report);
           else if (magic == kLocationMagic) need += sizeof(sensors::Report);
-          else if (magic == kCellularMagic) need += sizeof(cellular::Report);
+          else if (magic == cellular::kMagic) need += sizeof(cellular::Report);
           else break;
           continue;
         }
@@ -846,10 +845,10 @@ void* battery_main(void*) {
           sensors::Report report;
           memcpy(&report, record + 4, sizeof report);
           sensors::report_location(report);
-        } else if (magic == kCellularMagic) {
-          cellular::Report state;
-          memcpy(&state, record + 4, sizeof state);
-          if (cellular::valid_report(state)) cellular::report(state);
+        } else {
+          cellular::Report report;
+          memcpy(&report, record + 4, sizeof report);
+          cellular::report(report);
         }
       }
     }

@@ -347,8 +347,6 @@ struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
-constexpr int kCellularWaitOid = 0x1ff7;  // net.idroid.cellular.wait (futex wait, bypassing g_dyn)
-constexpr int kCellularOid = 0x1ff8;      // net.idroid.cellular (bypassing g_dyn)
 constexpr int kLocationWaitOid = 0x1ff9;  // net.idroid.location.wait (futex wait, bypassing g_dyn)
 constexpr int kLocationOid = 0x1ffd;      // net.idroid.location (bypassing g_dyn)
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
@@ -398,57 +396,28 @@ Sys motion_value(const uint64_t* a) {
 }
 
 constexpr char kCellularName[] = "net.idroid.cellular";
-constexpr char kCellularWaitName[] = "net.idroid.cellular.wait";
+constexpr int kCellularOid = 0x1ff8;
 
-// net.idroid.cellular: the host's last read-only Dual-SIM state (kernel/cellular.h),
-// read only, accessible to root system daemons (EPERM for untrusted apps).
-// Value: u32 generation, u32 zero, then cellular::Report (184 bytes) = 192 bytes.
-// ENOENT before the first report arrives.
-Sys cellular_value(const uint64_t* a, bool blocking_wait) {
-  struct __attribute__((packed)) Value {
-    uint32_t generation, zero;
+// net.idroid.cellular: the phone's SIM cards (kernel/cellular.h) for guest/cellular, on an
+// iPhone and for root only. The new value is the number of the report the caller has (u32,
+// 0: none); the call waits up to a minute for another one, then fails with EAGAIN. The old
+// value: u32 number of the report, then cellular::Report.
+Sys cellular_value(const uint64_t* a) {
+  struct {
+    uint32_t generation;
     cellular::Report report;
-  } v{};
-  static_assert(sizeof v == 192);
+  } v;
+  static_assert(sizeof v == 132);
   if (!identity::phone()) return Sys::fail(d::ENOENT_);
   if (proc::cred().euid != 0) return Sys::fail(d::EPERM_);
-  if (!blocking_wait && a[4]) return Sys::fail(d::EPERM_);
-  uint32_t seen_gen = 0;
-  int32_t timeout_ms = 1000;
-  if (blocking_wait && a[4]) {
-    if (a[5] == 4) {
-      if (!copy_in(&seen_gen, a[4], 4)) return Sys::fail(d::EFAULT_);
-    } else if (a[5] == 8) {
-      uint32_t req[2] = {};
-      if (!copy_in(req, a[4], 8)) return Sys::fail(d::EFAULT_);
-      seen_gen = req[0];
-      timeout_ms = static_cast<int32_t>(req[1]);
-      if (timeout_ms < 0 || timeout_ms > 60000) return Sys::fail(d::EINVAL_);
-    } else {
-      return Sys::fail(d::EINVAL_);
-    }
-  }
-  uint32_t generation = 0;
-  bool ok = blocking_wait
-                ? cellular::wait_for_change(seen_gen, timeout_ms, &v.report, &generation)
-                : cellular::current(&v.report, &generation);
-  if (!ok) return Sys::fail(blocking_wait ? d::EAGAIN_ : d::ENOENT_);
-  v.generation = generation;
-  if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
-  if (!a[2]) {
-    uint64_t sz = sizeof v;
-    return copy_out(a[3], &sz, sizeof sz) ? Sys::ok() : Sys::fail(d::EFAULT_);
-  }
-  uint64_t cap = 0;
-  if (!copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
-  if (cap < sizeof v) {
-    uint64_t sz = sizeof v;
-    if (!copy_out(a[3], &sz, sizeof sz)) return Sys::fail(d::EFAULT_);
-    return Sys::fail(d::ENOMEM_);
-  }
-  if (!copy_out(a[2], &v, sizeof v)) return Sys::fail(d::EFAULT_);
-  uint64_t sz = sizeof v;
-  return copy_out(a[3], &sz, sizeof sz) ? Sys::ok() : Sys::fail(d::EFAULT_);
+  uint32_t seen = 0;
+  uint64_t size = 0;
+  if (a[5] != sizeof seen) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&seen, a[4], sizeof seen) || !copy_in(&size, a[3], sizeof size))
+    return Sys::fail(d::EFAULT_);
+  if (size != sizeof v) return Sys::fail(d::EINVAL_);
+  if (!cellular::wait(seen, 60000, &v.report, &v.generation)) return Sys::fail(d::EAGAIN_);
+  return copy_out(a[2], &v, sizeof v) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
 
 constexpr char kLocationName[] = "net.idroid.location";
@@ -801,14 +770,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     }
     if (nl == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, nl))
       return reply_oid(&kMotionOid, sizeof kMotionOid);
-    if (nl == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, nl)) {
-      int oid = kCellularOid;
-      return reply_oid(&oid, sizeof oid);
-    }
-    if (nl == sizeof(kCellularWaitName) - 1 && !memcmp(nm, kCellularWaitName, nl)) {
-      int oid = kCellularWaitOid;
-      return reply_oid(&oid, sizeof oid);
-    }
+    if (nl == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, nl))
+      return reply_oid(&kCellularOid, sizeof kCellularOid);
     if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl)) {
       int oid = kLocationOid;
       return reply_oid(&oid, sizeof oid);
@@ -850,8 +813,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
   if (n == 1 && name[0] == kMotionOid) return motion_value(a);
-  if (n == 1 && name[0] == kCellularOid) return cellular_value(a, false);
-  if (n == 1 && name[0] == kCellularWaitOid) return cellular_value(a, true);
+  if (n == 1 && name[0] == kCellularOid) return cellular_value(a);
   if (n == 1 && name[0] == kLocationOid) return location_value(a, false, c.th);
   if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, true, c.th);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
@@ -904,10 +866,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);
-  if (a[1] == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, a[1]))
-    return cellular_value(a, false);
-  if (a[1] == sizeof(kCellularWaitName) - 1 && !memcmp(nm, kCellularWaitName, a[1]))
-    return cellular_value(a, true);
+  if (a[1] == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, a[1])) return cellular_value(a);
   if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1]))
     return location_value(a, false, c.th);
   if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))

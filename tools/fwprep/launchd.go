@@ -862,13 +862,9 @@ func cellularJob() map[string]any {
 		"Label":            "dev.idroid.cellular",
 		"ProgramArguments": []any{"/usr/libexec/idroid-cellular"},
 		"UserName":         "root",
-		"MachServices": map[string]any{
-			"com.apple.commcenter.coretelephony.xpc": true,
-			"com.apple.commcenter.xpc":               true,
-		},
-		"RunAtLoad":   true,
-		"KeepAlive":   map[string]any{"SuccessfulExit": false},
-		"ProcessType": "Background",
+		"RunAtLoad":        true,
+		"KeepAlive":        map[string]any{"SuccessfulExit": false},
+		"ProcessType":      "Background",
 	}
 }
 
@@ -979,7 +975,7 @@ func ownJobs(root string, lds map[string]any) bool {
 		delete(lds, locationJobKey)
 		changed = true
 	}
-	// The read-only cellular compatibility daemon (guest/cellular).
+	// The daemon that shows the phone's SIM cards (guest/cellular), while its setting is on.
 	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
 	if err == nil {
 		job := cellularJob()

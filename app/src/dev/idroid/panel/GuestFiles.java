@@ -79,13 +79,7 @@ final class GuestFiles {
             Log.w(TAG, "CarPlay disabled for this boot: the display encoder could not be installed");
             CarPlay.stop();
         }
-        if (device == Device.PHONE) {
-            copyCached(c, "assets/daemons-phone/", new File(root, "usr/libexec"));
-        } else {
-            // Remove stale phone-only cellular files so fwprep unregisters the job on iPad.
-            new File(root, "usr/libexec/idroid-cellular").delete();
-            new File(root, "usr/libexec/idroid-cellular-compat.dylib").delete();
-        }
+        if (device == Device.PHONE) cellular(c, root);
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         appCryptex(c, root, device);
         // With the launch daemons of the bootstrap's packages where that setting is on: a
@@ -551,6 +545,18 @@ final class GuestFiles {
     }
 
     /** Same as {@link #copy(Context, String, File)} with a persistent fingerprint stamp for stable destinations. */
+    /** The daemon that shows the phone's SIM cards in the status bar, while that is turned on (CellularLink). */
+    private static void cellular(Context c, File root) {
+        boolean on = CellularLink.optedIn(c);
+        File daemon = new File(root, "usr/libexec/idroid-cellular");
+        // SpringBoard keeps what the daemon published, and would show it again before there is
+        // anything newer, or for good once the daemon is gone.
+        if (on || daemon.exists())
+            new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
+        if (on) copyCached(c, "assets/cellular/", daemon.getParentFile());
+        else daemon.delete();
+    }
+
     private static int copyCached(Context c, String prefix, File to) {
         return copy(c, prefix, to, true);
     }

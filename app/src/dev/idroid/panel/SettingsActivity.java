@@ -73,7 +73,7 @@ public final class SettingsActivity extends Activity {
     private String hint;       // a choice just made, said under the card it belongs to
     private boolean showDesktopSetup;
     private boolean resumedOnce;
-    private boolean micEnabled;
+    private boolean micEnabled, cellularGranted;
     private boolean restartingMac;
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
@@ -174,7 +174,7 @@ public final class SettingsActivity extends Activity {
         if (rebuildIcons != null && rebuildIcons.isChecked() != panelPrefs.getBoolean(
                 IconCache.REBUILD + Device.current(this).model, false)) render();
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
-                && micEnabled != MicLink.enabled(this)) render();
+                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
         if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
@@ -189,9 +189,6 @@ public final class SettingsActivity extends Activity {
         }
         if (lanDetail != null) lanDetail.setText(lanSummary());
         if (locationDetail != null) locationDetail.setText(locationSummary());
-        if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE) {
-            CellularLink.onPermissionChanged(this);
-        }
         // An async operation started by another instance may have finished while this one
         // was covered (or may finish while this one is active). Adopt state and deliver any
         // one-time result once on this resumed page.
@@ -543,30 +540,27 @@ public final class SettingsActivity extends Activity {
         if (request == REQUEST_LAN && results.length > 0) {
             getSharedPreferences("panel", MODE_PRIVATE).edit().putBoolean("lanAsked", true).apply();
             if (lanDetail != null) lanDetail.setText(lanSummary());
-        } else if (request == CellularLink.REQUEST) {
-            boolean granted = results.length > 0 &&
-                    results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
-            CellularLink.setEnabled(this, granted);
-            render();
         } else if (request == MicLink.REQUEST) {
             boolean granted = results.length > 0 &&
                     results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
             MicLink.toggle(this, granted);
             render();
-            if (!granted && results.length > 0 && !isFinishing() && !isDestroyed()
-                    && !shouldShowRequestPermissionRationale(android.Manifest.permission.RECORD_AUDIO)) {
-                Dialogs.builder(this).setTitle(R.string.mic_input).setMessage(R.string.mic_denied)
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .setPositiveButton(R.string.settings_title, (dialog, which) -> {
-                            try {
-                                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        android.net.Uri.fromParts("package", getPackageName(), null)));
-                            } catch (ActivityNotFoundException e) {
-                                openSettingsAction(Settings.ACTION_SETTINGS);
-                            }
-                        }).show();
-            }
+            if (!granted) permissionDenied(permissions, R.string.mic_input, R.string.mic_denied);
+        } else if (request == CellularLink.REQUEST) {
+            if (CellularLink.granted(this)) CellularLink.toggle(this, true);
+            else permissionDenied(permissions, R.string.cellular_status, R.string.cellular_status_denied);
+            render();
         }
+    }
+
+    /** Android asks no more for a permission denied for good: only its settings can still allow it. */
+    private void permissionDenied(String[] permissions, int title, int message) {
+        if (permissions.length == 0 || isFinishing() || isDestroyed()
+                || shouldShowRequestPermissionRationale(permissions[0])) return;
+        Dialogs.builder(this).setTitle(title).setMessage(message)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_title, (dialog, which) -> appPermissions())
+                .show();
     }
 
     /** Whether a page has anything to show for the device that runs: asked before a row leads to it, and of a page restored. */
@@ -1263,11 +1257,11 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.location_access,
                         "location gps permission 位置 定位 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
-                if (Device.current(this) == Device.PHONE && CellularLink.supported(this)) {
-                    indexSetting(R.string.settings_cellular_status,
-                            "cellular signal dual sim carrier mobile data phone permission 蜂窝 信号 双卡 运营商 权限",
-                            Page.HARDWARE, R.drawable.ic_ui_home_hardware, blue);
-                }
+            }
+            if (CellularLink.supported(this)) {
+                indexSetting(R.string.cellular_status,
+                        "cellular signal sim carrier phone permission 蜂窝 信号 双卡 运营商 电话 权限", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
             }
             if (Build.VERSION.SDK_INT >= 37) {
                 indexSetting(R.string.net_lan,
@@ -1870,24 +1864,16 @@ public final class SettingsActivity extends Activity {
         if (current.ios())
             locationDetail = row(g, getString(R.string.location_access), getString(locationSummary()),
                     v -> appPermissions());
-        if (current == Device.PHONE && CellularLink.supported(this)) {
-            boolean cellOn = CellularLink.enabled(this) && CellularLink.hasReadPhoneState(this);
-            ui.switchRow(g, getString(R.string.settings_cellular_status),
-                    getString(cellOn ? R.string.settings_cellular_status_on : R.string.settings_cellular_status_off),
-                    cellOn,
+        cellularGranted = CellularLink.granted(this);
+        if (CellularLink.supported(this)) {
+            boolean optedIn = CellularLink.optedIn(this);
+            ui.switchRow(g, getString(R.string.cellular_status),
+                    getString(optedIn && !cellularGranted ? R.string.cellular_status_revoked
+                            : R.string.cellular_status_detail), optedIn,
                     (button, checked) -> {
-                        if (!checked) {
-                            CellularLink.setEnabled(this, false);
-                            render();
-                        } else if (CellularLink.hasReadPhoneState(this)) {
-                            CellularLink.setEnabled(this, true);
-                            render();
-                        } else {
-                            requestPermissions(new String[]{android.Manifest.permission.READ_PHONE_STATE},
-                                    CellularLink.REQUEST);
-                        }
+                        CellularLink.toggle(this, checked);
+                        button.post(this::render);
                     });
-            ui.footer(g, getString(R.string.settings_cellular_status_help));
         }
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());

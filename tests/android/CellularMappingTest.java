@@ -4,47 +4,44 @@ package dev.idroid.panel;
 
 import java.nio.charset.StandardCharsets;
 
-/**
- * JVM regression tests exercising the production CellularMapping helpers.
- */
 public final class CellularMappingTest {
-    private static void check(boolean cond, String msg) {
-        if (!cond) throw new AssertionError(msg);
+    private static void type(int network, int override, int expected) {
+        int got = CellularMapping.type(network, override);
+        if (got != expected)
+            throw new AssertionError("network " + network + ", override " + override + ": " + got + ", not " + expected);
     }
 
-    private static String repeat(String s, int count) {
-        StringBuilder sb = new StringBuilder(s.length() * count);
-        for (int i = 0; i < count; i++) sb.append(s);
-        return sb.toString();
+    private static void carrier(String name, String expected) {
+        byte[] b = CellularMapping.carrier(name);
+        if (b.length != CellularMapping.CARRIER_BYTES || b[b.length - 1] != 0)
+            throw new AssertionError(name + ": no NUL-terminated field");
+        String got = new String(b, StandardCharsets.UTF_8).replace("\0", "");
+        if (!got.equals(expected)) throw new AssertionError(name + ": " + got);
+    }
+
+    private static String repeat(String s, int n) {
+        StringBuilder b = new StringBuilder();
+        while (n-- > 0) b.append(s);
+        return b.toString();
     }
 
     public static void main(String[] args) {
-        // Android 10 (API 29) standalone NR must classify as 5G.
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_NR, 0, 29) == CellularMapping.TECH_5G, "API 29 NR -> 5G");
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_NR, 0, 34) == CellularMapping.TECH_5G, "API 34 NR -> 5G");
-        // Android 11 (API 30) NR overrides including deprecated mmWave alias (4).
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_LTE, CellularMapping.OVERRIDE_NR_NSA, 30) == CellularMapping.TECH_5G, "API 30 NR_NSA -> 5G");
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_LTE, CellularMapping.OVERRIDE_NR_NSA_MMWAVE, 30) == CellularMapping.TECH_5G, "API 30 NR_NSA_MMWAVE -> 5G");
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_LTE, CellularMapping.OVERRIDE_NR_ADVANCED, 31) == CellularMapping.TECH_5G, "API 31 NR_ADV -> 5G");
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_LTE, CellularMapping.OVERRIDE_LTE_CA, 30) == CellularMapping.TECH_4G, "API 30 LTE_CA -> 4G");
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_LTE, CellularMapping.OVERRIDE_LTE_ADV_PRO, 30) == CellularMapping.TECH_4G, "API 30 LTE_ADV_PRO -> 4G");
-        // Override ignored below API 30.
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_LTE, CellularMapping.OVERRIDE_NR_NSA, 29) == CellularMapping.TECH_4G, "API 29 ignores override");
-        // IWLAN must not advertise cellular LTE/4G.
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_IWLAN, CellularMapping.OVERRIDE_LTE_CA, 33) == CellularMapping.TECH_NONE, "IWLAN -> NONE");
-        // Legacy technologies.
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_EHRPD, 0, 28) == CellularMapping.TECH_3G, "EHRPD -> 3G");
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_HSPAP, 0, 26) == CellularMapping.TECH_3G, "HSPAP -> 3G");
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_UMTS, 0, 26) == CellularMapping.TECH_3G, "UMTS -> 3G");
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_EDGE, 0, 26) == CellularMapping.TECH_2G, "EDGE -> 2G");
-        check(CellularMapping.mapNetworkTech(CellularMapping.NETWORK_TYPE_GPRS, 0, 26) == CellularMapping.TECH_2G, "GPRS -> 2G");
-        // Carrier sanitization + UTF-8 multibyte truncation boundary safety.
-        check(CellularMapping.sanitizeCarrier(null).isEmpty(), "null carrier -> empty");
-        check("Viettel".equals(CellularMapping.sanitizeCarrier("  Viettel  ")), "trimmed carrier");
-        String viet = repeat("MạngDiĐộngViệtNam", 5);
-        byte[] out = CellularMapping.sanitizeCarrier(viet).getBytes(StandardCharsets.UTF_8);
-        check(out.length < CellularMapping.MAX_CARRIER_BYTES, "UTF-8 carrier truncated below 64 bytes");
-        check(!CellularMapping.sanitizeCarrier(viet).contains("\uFFFD"), "no broken UTF-8 replacement char");
-        System.out.println("CellularMappingTest: 18/18 passed");
+        type(0, 0, 0);     // unknown
+        type(2, 0, 3);     // EDGE
+        type(15, 0, 4);    // HSPA+
+        type(13, 0, 6);    // LTE
+        type(13, 1, 9);    // LTE with carrier aggregation
+        type(13, 3, 10);   // LTE with 5G beside it
+        type(20, 0, 10);   // 5G alone
+        type(20, 5, 11);
+        type(18, 1, 0);    // calls over Wi-Fi are no mobile network
+
+        carrier("", "");
+        carrier("  Viettel ", "Viettel");
+        carrier("中国移动", "中国移动");
+        carrier(repeat("a", 80), repeat("a", 60));
+        carrier(repeat("移", 30), repeat("移", 20));
+        carrier("a" + repeat("移", 30), "a" + repeat("移", 19));
+        System.out.println("CellularMappingTest: ok");
     }
 }

@@ -1,15 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Minimal entitlements for the read-only cellular compatibility daemon.
-     It reads Android's Dual-SIM state from ikernel's net.idroid.cellular sysctl
-     (root-only) and hosts com.apple.commcenter.coretelephony.xpc as a read-only
-     service backed strictly by real host state. -->
+<!-- For guest/cellular: SystemStatus takes a status domain's data only from a program that is
+     entitled to publish it. -->
 <plist version="1.0">
 <dict>
   <key>platform-application</key><true/>
   <key>com.apple.private.security.no-sandbox</key><true/>
-  <key>com.apple.commcenter.coretelephony.xpc</key><true/>
-  <key>com.apple.commcenter.xpc</key><true/>
-  <key>com.apple.security.iokit-user-client-class</key><array/>
+  <key>com.apple.systemstatus.publisher.domains</key>
+  <array><string>status-bar-overrides</string></array>
 </dict>
 </plist>

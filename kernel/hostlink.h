@@ -121,10 +121,8 @@
 //   known), f32 horizontal accuracy (m), f32 vertical accuracy, f32 speed (m/s),
 //   f32 course (degrees; each of the last three < 0: not known), i64 when Android made
 //   the fix (ns of CLOCK_BOOTTIME, Location.getElapsedRealtimeNanos).
-// The same link carries 188-byte read-only Dual-SIM cellular reports (kernel/cellular.h):
-//   u32 'IDCL', then cellular::Report (184 bytes: version, flags, active_sim_count,
-//   default_data_slot, default_voice_slot, reserved, SimSlot[2]). Contains no sensitive
-//   identifiers (no IMSI, ICCID, IMEI, MSISDN, or cell IDs).
+// And the phone's SIM cards, for an iPhone's status bar: u32 'IDCL', then cellular::Report
+//   (kernel/cellular.h, 128 bytes).
 // An ikernel that does not know a record's magic ends the connection; the app connects again.
 //
 // The camera LED torch uses a second Unix socket in the Android app's private directory
