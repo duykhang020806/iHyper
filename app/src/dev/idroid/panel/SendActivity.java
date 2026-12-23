@@ -85,9 +85,16 @@ public final class SendActivity extends Activity {
         name = name.replace('/', '_');
         if (name.startsWith(".")) name = "_" + name;
         File f = new File(dir, name);
-        for (int k = 2; f.exists(); k++) {
-            int dot = name.lastIndexOf('.');
-            f = new File(dir, (dot > 0 ? name.substring(0, dot) : name) + " (" + k + ")" + (dot > 0 ? name.substring(dot) : ""));
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int k = 2; ; k++) {
+            try {
+                if (f.createNewFile()) break;
+            } catch (IOException e) {
+                return false;
+            }
+            f = new File(dir, stem + " (" + k + ")" + ext);
         }
         try (InputStream in = getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(f)) {
             if (in == null) throw new IOException("no stream");
