@@ -17,6 +17,11 @@ from urllib.parse import urlparse
 from PIL import Image
 
 FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
+# Header-only peripheral requests the web viewer does not serve (matching tools/panel.py).
+SENSOR_RATE = 0x52534449
+KEYBOARD_LEDS, GAMEPAD_LIGHTS, GAMEPAD_MOTOR = 0x4C4B4449, 0x4C474449, 0x56474449
+GAMEPAD_COLOR, GAMEPAD_ENABLE = 0x43474449, 0x45474449
+IGNORED_PACKETS = (SENSOR_RATE, KEYBOARD_LEDS, GAMEPAD_LIGHTS, GAMEPAD_MOTOR, GAMEPAD_COLOR, GAMEPAD_ENABLE)
 
 HTML_PAGE = """<!doctype html>
 <html lang="en">
@@ -233,6 +238,8 @@ class PanelBridge:
                     elif magic == POWER:
                         with self.lock:
                             self.power = bool(a)
+                    elif magic in IGNORED_PACKETS:
+                        continue
                     else:
                         raise ValueError(f"unknown panel packet magic: {magic:#x}")
             except Exception:
