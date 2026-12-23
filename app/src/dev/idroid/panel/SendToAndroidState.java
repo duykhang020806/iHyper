@@ -5,6 +5,8 @@ package dev.idroid.panel;
 import java.io.File;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.Map;
 import java.util.Set;
 
 /** Pure-Java state transitions and download-mark pruning for {@link SendToAndroid}. */
@@ -40,5 +42,18 @@ final class SendToAndroidState {
     static boolean downloadsChanged(long since, long mark, Set<String> storedDone, Set<String> kept) {
         Set<String> prev = storedDone != null ? storedDone : Collections.emptySet();
         return mark != since || !kept.equals(prev);
+    }
+
+    /** Removes tracked size entries belonging directly to dir that are no longer in present. */
+    static void pruneSizes(Map<String, String> sizes, File dir, Set<String> present) {
+        if (sizes == null || sizes.isEmpty() || dir == null) return;
+        String prefix = dir.getPath() + File.separator;
+        Iterator<String> it = sizes.keySet().iterator();
+        while (it.hasNext()) {
+            String path = it.next();
+            if (!path.startsWith(prefix)) continue;
+            if (path.indexOf(File.separatorChar, prefix.length()) >= 0) continue;
+            if (present == null || !present.contains(path)) it.remove();
+        }
     }
 }

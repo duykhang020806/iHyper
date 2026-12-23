@@ -169,6 +169,7 @@ final class SendToAndroid {
                 lastStorage = null;
                 sendDir = null;
                 downloadsDir = null;
+                sizes.clear();
                 if (device.ios()) copyDownloads(device, null);
             }
         } else {
@@ -196,7 +197,9 @@ final class SendToAndroid {
         watch(dir);
         File[] files = dir.listFiles(REGULAR_FILES);
         if (files == null) return;
+        Set<String> present = new HashSet<>(files.length);
         for (File f : files) {
+            present.add(f.getPath());
             if (f.getName().startsWith(".")) continue;
             if (!settled(f) || !done(f)) continue;  // still being written, or not known to be done
             String v = version(f);
@@ -207,11 +210,13 @@ final class SendToAndroid {
                 context.getContentResolver().delete(u, null, null);
                 continue;
             }
+            present.remove(f.getPath());
             sizes.remove(f.getPath());
             closed.remove(f.getName());
             if (!f.delete()) Log.w(TAG, "send to Android: cannot remove " + f);
             announce(f.getName(), u);
         }
+        SendToAndroidState.pruneSizes(sizes, dir, present);
     }
 
     /**
@@ -238,11 +243,13 @@ final class SendToAndroid {
         }
         File[] files = dir != null ? dir.listFiles(REGULAR_FILES) : null;
         if (files == null) return;
+        Set<String> present = new HashSet<>(files.length);
         Set<String> storedDone = prefs.getStringSet(doneKey, Collections.emptySet());
         if (storedDone == null) storedDone = Collections.emptySet();
         Set<String> done = null;  // copied on demand only when a file is exported this look
         long newest = since, waiting = Long.MAX_VALUE;  // waiting: the oldest file not yet copied
         for (File f : files) {
+            present.add(f.getPath());
             if (f.getName().startsWith(".")) continue;
             long m = f.lastModified();
             if (m <= since) continue;
@@ -261,12 +268,14 @@ final class SendToAndroid {
                 waiting = Math.min(waiting, m);  // failed or changed: again at a later look
                 continue;
             }
+            present.remove(f.getPath());
             sizes.remove(f.getPath());
             announce(f.getName(), u);
             if (done == null) done = new HashSet<>(storedDone);
             done.add(key);
             newest = Math.max(newest, m);
         }
+        SendToAndroidState.pruneSizes(sizes, dir, present);
         long mark = SendToAndroidState.downloadMark(since, newest, waiting);
         Set<String> currentDone = done != null ? done : storedDone;
         // What the mark now covers needs no record.
