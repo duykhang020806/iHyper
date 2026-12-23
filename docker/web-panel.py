@@ -274,17 +274,18 @@ class PanelBridge:
             time.sleep(0.06)
             return self.send_raw(struct.pack("<IIIII", KEY, page, usage, 0, 0))
 
-    def swipe(self, x0: float, y0: float, x1: float, y1: float, duration: float = 0.25) -> None:
+    def swipe(self, x0: float, y0: float, x1: float, y1: float, duration: float = 0.25) -> bool:
         duration = max(0.02, min(float(duration), 5.0))
         steps = max(2, int(duration * 60))
         with self.input_lock:
             if not self._send_touch(0, x0, y0):
-                return
+                return False
             for i in range(1, steps + 1):
                 t = i / steps
                 time.sleep(duration / steps)
-                self._send_touch(1, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
-            self._send_touch(2, x1, y1)
+                if not self._send_touch(1, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t):
+                    return False
+            return self._send_touch(2, x1, y1)
 
 
 MAX_CONTROL_BODY = 1 << 20
@@ -460,15 +461,15 @@ def make_handler(bridge: PanelBridge):
             try:
                 if self.path == "/api/touch":
                     phase = int(control_number(data, "phase", 0, 0, 3))
-                    bridge.touch(phase, control_number(data, "x", 0.5, 0.0, 1.0),
-                                 control_number(data, "y", 0.5, 0.0, 1.0))
+                    ok = bridge.touch(phase, control_number(data, "x", 0.5, 0.0, 1.0),
+                                      control_number(data, "y", 0.5, 0.0, 1.0))
                 elif self.path == "/api/key":
                     name = data.get("name", "")
                     if not isinstance(name, str) or name not in KEY_CODES:
                         raise InvalidControl(f"unknown key: {name!r}")
-                    bridge.key(name)
+                    ok = bridge.key(name)
                 elif self.path == "/api/swipe":
-                    bridge.swipe(
+                    ok = bridge.swipe(
                         control_number(data, "x0", 0.5, 0.0, 1.0),
                         control_number(data, "y0", 0.99, 0.0, 1.0),
                         control_number(data, "x1", 0.5, 0.0, 1.0),
@@ -480,6 +481,9 @@ def make_handler(bridge: PanelBridge):
                     return
             except InvalidControl as e:
                 self.send_error(HTTPStatus.BAD_REQUEST, str(e))
+                return
+            if not ok:
+                self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "panel link unavailable")
                 return
             self.send_response(HTTPStatus.NO_CONTENT)
             self.send_header("Content-Length", "0")
