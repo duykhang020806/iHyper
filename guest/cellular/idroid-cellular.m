@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Read-only Dual-SIM cellular status daemon for iOS guests.
-// Consumes 'IDCL' state via sysctl("net.idroid.cellular.wait") at 0% idle CPU
-// and publishes native STStatusBarDataCellularEntry entries through
-// STStatusBarOverridesStatusDomainPublisher (SystemStatus.framework).
-// Privacy: no IMSI, ICCID, IMEI, MSISDN, or cell IDs exist in this protocol.
+// Diagnostic build (ci/test-cellular-systemstatus only) for verifying live
+// STStatusBarOverridesStatusDomainPublisher API on iOS 27.2.1.
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -50,6 +49,38 @@ struct __attribute__((packed)) Value {
 };
 _Static_assert(sizeof(struct Value) == 192, "net.idroid.cellular layout");
 
+static FILE* g_log = NULL;
+
+static void dlog(const char* fmt, ...) {
+  if (!g_log) {
+    g_log = fopen("/private/var/tmp/idroid-cellular.log", "a");
+    if (!g_log) g_log = stderr;
+  }
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(g_log, fmt, ap);
+  va_end(ap);
+  fputc('\n', g_log);
+  fflush(g_log);
+}
+
+static void dump_methods(const char* className) {
+  Class cls = NSClassFromString([NSString stringWithUTF8String:className]);
+  if (!cls) {
+    dlog("class %s: MISSING", className);
+    return;
+  }
+  unsigned int n = 0;
+  Method* ms = class_copyMethodList(cls, &n);
+  dlog("class %s (super=%s, %u methods):", className,
+       class_getName(class_getSuperclass(cls)), n);
+  for (unsigned int i = 0; i < n; i++) {
+    dlog("  - %s  [%s]", sel_getName(method_getName(ms[i])),
+         method_getTypeEncoding(ms[i]));
+  }
+  free(ms);
+}
+
 static BOOL read_cellular(struct Value* v) {
   size_t len = sizeof *v;
   return sysctlbyname("net.idroid.cellular", v, &len, NULL, 0) == 0 && len == sizeof *v;
@@ -77,9 +108,6 @@ static NSString* carrier_of(const struct SimSlot* s) {
   return [[NSString alloc] initWithBytes:s->carrier length:n encoding:NSUTF8StringEncoding] ?: @"";
 }
 
-// STStatusBarDataCellularEntry network types:
-//   11 = "5G+" and 6 = "LTE" verified on Pixel 6 (iOS 27.2.1).
-//   2G/3G values require device confirmation.
 static NSInteger entry_type_of(uint8_t tech) {
   switch (tech) {
     case kTech5G: return 11;
@@ -92,15 +120,22 @@ static NSInteger entry_type_of(uint8_t tech) {
 
 static void safe_kvc(id obj, id value, NSString* key) {
   if (!obj || !key) return;
-  @try { [obj setValue:value forKey:key]; } @catch (NSException* e) { (void)e; }
+  @try {
+    [obj setValue:value forKey:key];
+  } @catch (NSException* e) {
+    dlog("KVC ERROR %s.%s = %s: %s", class_getName([obj class]), key.UTF8String,
+         value ? [[value description] UTF8String] : "(nil)", e.reason.UTF8String);
+  }
 }
 
 static void set_obj_prop(id obj, const char* setter, NSString* key, id value) {
   if (!obj) return;
   SEL sel = sel_registerName(setter);
   if ([obj respondsToSelector:sel]) {
+    dlog("set_obj_prop %s -> %s", class_getName([obj class]), setter);
     ((void (*)(id, SEL, id))objc_msgSend)(obj, sel, value);
   } else {
+    dlog("set_obj_prop %s fallback KVC %s", class_getName([obj class]), key.UTF8String);
     safe_kvc(obj, value, key);
   }
 }
@@ -116,11 +151,15 @@ static id make_cellular_entry(const struct SimSlot* s, const struct Report* r) {
   if (bars < 0) bars = 0;
   if (bars > 4) bars = 4;
   NSInteger netType = inService ? entry_type_of(s->network_tech) : 0;
+  NSString* carrier = carrier_of(s);
+  dlog("make_cellular_entry carrier='%s' bars=%d type=%ld status=%d",
+       carrier.UTF8String, bars, (long)netType, kStatusConnected);
   safe_kvc(entry, @YES, @"enabled");
   safe_kvc(entry, @(kStatusConnected), @"status");
   safe_kvc(entry, @(bars), @"displayValue");
-  safe_kvc(entry, carrier_of(s), @"string");
+  safe_kvc(entry, carrier, @"string");
   safe_kvc(entry, @(netType), @"type");
+  dlog("entry description: %s", [[entry description] UTF8String]);
   return entry;
 }
 
@@ -130,7 +169,6 @@ static id make_status_bar_data(const struct Report* r) {
   if (!cls) return nil;
   id data = [[cls alloc] init];
   if (!data) return nil;
-  // Order active SIMs so a lone SIM in slot 1 uses the primary entry.
   id primary = nil, secondary = nil;
   if (r->active_sim_count > 0) {
     int first = r->slots[0].present ? 0 : (r->slots[1].present ? 1 : -1);
@@ -144,20 +182,25 @@ static id make_status_bar_data(const struct Report* r) {
 }
 
 static void publish_report(id publisher, const struct Report* r) {
+  dlog("publish_report active=%u flags=0x%x", r->active_sim_count, r->flags);
   if (!publisher) return;
   id barData = make_status_bar_data(r);
   if (!barData) {
-    fprintf(stderr, "idroid-cellular: STStatusBarData unavailable\n");
+    dlog("STStatusBarData unavailable");
     return;
   }
   SEL updSel = sel_registerName("updateDataWithBlock:");
   if ([publisher respondsToSelector:updSel]) {
+    dlog("calling updateDataWithBlock:");
     struct Report copy = *r;
     ((void (*)(id, SEL, void (^)(id)))objc_msgSend)(publisher, updSel, ^(id mutableData) {
+      dlog("inside updateDataWithBlock: mutableData=%s",
+           mutableData ? class_getName([mutableData class]) : "(nil)");
       if (!mutableData) return;
       if ([mutableData respondsToSelector:sel_registerName("setCustomOverrides:")]) {
         set_obj_prop(mutableData, "setCustomOverrides:", @"customOverrides", barData);
       } else {
+        dump_methods(class_getName([mutableData class]));
         id primary = nil, secondary = nil;
         if (copy.active_sim_count > 0) {
           int first = copy.slots[0].present ? 0 : (copy.slots[1].present ? 1 : -1);
@@ -168,11 +211,13 @@ static void publish_report(id publisher, const struct Report* r) {
         set_obj_prop(mutableData, "setCellularEntry:", @"cellularEntry", primary);
         set_obj_prop(mutableData, "setSecondaryCellularEntry:", @"secondaryCellularEntry", secondary);
       }
+      dlog("mutableData after: %s", [[mutableData description] UTF8String]);
     });
     return;
   }
   SEL setSel = sel_registerName("setData:");
   if ([publisher respondsToSelector:setSel]) {
+    dlog("calling setData:");
     id payload = barData;
     Class domainCls = NSClassFromString(@"STStatusBarOverridesStatusDomainData");
     if (domainCls) {
@@ -185,36 +230,49 @@ static void publish_report(id publisher, const struct Report* r) {
     ((void (*)(id, SEL, id))objc_msgSend)(publisher, setSel, payload);
     return;
   }
-  fprintf(stderr, "idroid-cellular: publisher has neither updateDataWithBlock: nor setData:\n");
+  dlog("publisher has neither updateDataWithBlock: nor setData:");
 }
 
 int main(void) {
   @autoreleasepool {
     signal(SIGPIPE, SIG_IGN);
+    dlog("=== idroid-cellular diagnostic start pid=%d ===", getpid());
     if (!dlopen("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus", RTLD_NOW)) {
-      fprintf(stderr, "idroid-cellular: cannot load SystemStatus.framework: %s\n", dlerror());
+      dlog("dlopen failed: %s", dlerror());
       return 1;
     }
+    dump_methods("STStatusBarOverridesStatusDomainPublisher");
+    dump_methods("STStatusDomainPublisher");
+    dump_methods("STStatusBarOverridesStatusDomainData");
+    dump_methods("STMutableStatusBarOverridesStatusDomainData");
+    dump_methods("STMutableStatusBarData");
+    dump_methods("STStatusBarDataCellularEntry");
+    dump_methods("STStatusBarDataNetworkEntry");
+    dump_methods("STStatusBarDataStringEntry");
+    dump_methods("STStatusBarDataEntry");
+
     Class pubCls = NSClassFromString(@"STStatusBarOverridesStatusDomainPublisher");
     if (!pubCls) {
-      fprintf(stderr, "idroid-cellular: STStatusBarOverridesStatusDomainPublisher not found\n");
+      dlog("STStatusBarOverridesStatusDomainPublisher not found");
       return 1;
     }
     id publisher = [[pubCls alloc] init];
-    if (!publisher) {
-      fprintf(stderr, "idroid-cellular: failed to allocate publisher\n");
-      return 1;
-    }
+    dlog("publisher=%s", publisher ? [[publisher description] UTF8String] : "(nil)");
+    if (!publisher) return 1;
 
     uint32_t seen_gen = 0;
     struct Value v;
-    if (read_cellular(&v) && v.generation > 0) {
+    BOOL initOk = read_cellular(&v);
+    dlog("initial read_cellular ok=%d errno=%d gen=%u active=%u",
+         initOk, errno, v.generation, v.report.active_sim_count);
+    if (initOk && v.generation > 0) {
       seen_gen = v.generation;
       publish_report(publisher, &v.report);
     }
 
     for (;;) {
       if (!wait_cellular(seen_gen, 60000, &v)) {
+        dlog("wait_cellular failed errno=%d", errno);
         if (errno == ENOENT || errno == EPERM) _exit(0);
         if (errno == ENOTSUP) {
           if (!read_cellular(&v)) {
@@ -230,6 +288,7 @@ int main(void) {
       }
       if (v.generation == seen_gen) continue;
       seen_gen = v.generation;
+      dlog("update gen=%u active=%u flags=0x%x", seen_gen, v.report.active_sim_count, v.report.flags);
       @autoreleasepool {
         publish_report(publisher, &v.report);
       }
