@@ -93,7 +93,7 @@ final class SendToAndroid {
      */
     private static final long QUIET_MS = 5 * 60_000L;
     private final Set<String> closed = Collections.synchronizedSet(new HashSet<>());
-    private FileObserver watch;
+    private volatile FileObserver watch;
     private String watched;  // the folder watch looks at
     private long watchedSince;
 
@@ -104,15 +104,17 @@ final class SendToAndroid {
         closed.clear();
         watched = dir.getPath();
         watchedSince = System.currentTimeMillis();
-        watch = new FileObserver(watched, FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO | FileObserver.MODIFY
+        FileObserver observer = new FileObserver(watched, FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO | FileObserver.MODIFY
                 | FileObserver.CREATE | FileObserver.MOVED_FROM | FileObserver.DELETE
                 | FileObserver.DELETE_SELF | FileObserver.MOVE_SELF) {
             @Override
             public void onEvent(int event, String name) {
+                if (watch != this) return;
                 if ((event & (FileObserver.DELETE_SELF | FileObserver.MOVE_SELF)) != 0) {
                     // The folder itself went (deleted or renamed in Files): the next look makes
                     // it again and watches the new one.
-                    handler.post(() -> unwatch());
+                    final FileObserver self = this;
+                    handler.post(() -> { if (watch == self) unwatch(); });
                     return;
                 }
                 if (name == null) return;
@@ -120,7 +122,8 @@ final class SendToAndroid {
                 else closed.remove(name);  // written to, made, moved away or deleted: not done
             }
         };
-        watch.startWatching();
+        watch = observer;
+        observer.startWatching();
     }
 
     private void unwatch() {
