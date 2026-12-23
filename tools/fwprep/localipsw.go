@@ -33,6 +33,9 @@ func openLocalIPSW(f *os.File, fw firmwareSet) (*localIPSW, error) {
 	return parseLocalIPSW(f, size, fw.members())
 }
 func parseLocalIPSW(source io.ReaderAt, size int64, members []ipswMember) (*localIPSW, error) {
+	if len(members) == 0 {
+		return nil, fmt.Errorf("empty IPSW member list")
+	}
 	z, err := zip.NewReader(source, size)
 	if err != nil {
 		return nil, err
