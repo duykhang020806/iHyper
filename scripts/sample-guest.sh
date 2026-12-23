@@ -14,8 +14,14 @@ while [ $i -lt $wait ]; do
     if [ "$cpu" -gt "$ticks" ]; then
       p=${line%% *}
       echo "sampling $line"
-      su 0 simpleperf record -e cpu-clock --call-graph fp -p "$p" --duration 3 -o /data/local/tmp/perf.data >/dev/null 2>&1
-      su 0 simpleperf report -i /data/local/tmp/perf.data -g caller --sort dso,vaddr_in_file 2>/dev/null | head -60
+      if ! su 0 simpleperf record -e cpu-clock --call-graph fp -p "$p" --duration 3 -o /data/local/tmp/perf.data >/dev/null 2>&1; then
+        echo "sample-guest.sh: simpleperf record failed for pid $p" >&2
+        exit 1
+      fi
+      if ! su 0 simpleperf report -i /data/local/tmp/perf.data -g caller --sort dso,vaddr_in_file 2>/dev/null | head -60; then
+        echo "sample-guest.sh: simpleperf report failed" >&2
+        exit 1
+      fi
       exit 0
     fi
   fi
