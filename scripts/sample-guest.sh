@@ -18,10 +18,11 @@ while [ $i -lt $wait ]; do
         echo "sample-guest.sh: simpleperf record failed for pid $p" >&2
         exit 1
       fi
-      if ! su 0 simpleperf report -i /data/local/tmp/perf.data -g caller --sort dso,vaddr_in_file 2>/dev/null | head -60; then
+      if ! report=$(su 0 simpleperf report -i /data/local/tmp/perf.data -g caller --sort dso,vaddr_in_file 2>/dev/null); then
         echo "sample-guest.sh: simpleperf report failed" >&2
         exit 1
       fi
+      printf '%s\n' "$report" | head -60
       exit 0
     fi
   fi
