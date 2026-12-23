@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- For guest/cellular: SystemStatus takes a status domain's data only from a program that is
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     For guest/cellular: SystemStatus takes a status domain's data only from a program that is
      entitled to publish it. -->
 <plist version="1.0">
 <dict>

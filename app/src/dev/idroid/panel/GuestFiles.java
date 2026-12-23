@@ -550,7 +550,6 @@ final class GuestFiles {
         return copy(c, prefix, to, false);
     }
 
-    /** Same as {@link #copy(Context, String, File)} with a persistent fingerprint stamp for stable destinations. */
     /** The daemon that shows the phone's SIM cards in the status bar, while that is turned on (CellularLink). */
     private static void cellular(Context c, File root) {
         boolean on = CellularLink.optedIn(c);
@@ -563,6 +562,7 @@ final class GuestFiles {
         else daemon.delete();
     }
 
+    /** Same as {@link #copy(Context, String, File)} with a persistent fingerprint stamp for stable destinations. */
     private static int copyCached(Context c, String prefix, File to) {
         return copy(c, prefix, to, true);
     }
