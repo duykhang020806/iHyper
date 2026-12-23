@@ -17,6 +17,8 @@ from urllib.parse import urlparse
 from PIL import Image
 
 FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
+MAX_FRAME_DIM = 8192
+MAX_FRAME_BYTES = 64 << 20
 
 HTML_PAGE = """<!doctype html>
 <html lang="en">
@@ -215,6 +217,8 @@ class PanelBridge:
                 while True:
                     magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
                     if magic == FRAME:
+                        if a == 0 or b == 0 or a > MAX_FRAME_DIM or b > MAX_FRAME_DIM or a * b * 4 > MAX_FRAME_BYTES:
+                            raise ValueError(f"invalid frame dimensions: {a}x{b}")
                         rgba = recv_exact(s, a * b * 4)
                         img = Image.frombytes("RGBA", (a, b), rgba).convert("RGB")
                         # Scale down slightly if huge to keep MJPEG responsive
