@@ -1,20 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Read-only Dual-SIM cellular compatibility daemon for iOS guest.
-//
-// The Android app reads SubscriptionManager / TelephonyManager / TelephonyCallback
-// (app/src/dev/idroid/panel/CellularLink.java) and sends a validated 188-byte 'IDCL'
-// record to ikernel over battery.sock (kernel/cellular.h). This daemon blocks in
-// ikernel on sysctl("net.idroid.cellular.wait") at 0% idle CPU and exposes strictly
-// read-only endpoints on com.apple.commcenter.coretelephony.xpc (NSXPC) and
-// com.apple.commcenter.xpc (raw XPC) backed by that real host state.
-//
-// Privacy & security boundary:
-//   - No fake overlays, no fabricated SIM credentials, no baseband hardware spoofing.
-//   - No IMSI, ICCID, IMEI, MSISDN/phone number, or cell location IDs exist anywhere
-//     in the wire protocol or in this daemon.
-//   - Calling, emergency calling, SMS, Personal Hotspot, satellite, and write/control
-//     selectors return explicit unsupported errors (ENOTSUP) or NO/nil.
+// Read-only Dual-SIM cellular compatibility daemon for iOS guests.
+// Consumes 'IDCL' state via sysctl("net.idroid.cellular.wait") at 0% idle CPU
+// and serves read-only CoreTelephony endpoints on NSXPC and raw XPC.
+// Privacy: no IMSI, ICCID, IMEI, MSISDN, or cell IDs exist in this protocol.
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -34,49 +23,38 @@ extern xpc_connection_t idroid_mach_listener(const char*, dispatch_queue_t, uint
 static NSString* const kCellularServiceName = @"com.apple.commcenter.coretelephony.xpc";
 static const char kRawXpcServiceName[] = "com.apple.commcenter.xpc";
 
-static const uint32_t kFlagAirplaneMode = 1u << 1;
-static const uint32_t kFlagMobileDataEnabled = 1u << 2;
-static const uint32_t kFlagCellularActive = 1u << 3;
+enum {
+  kFlagAirplaneMode = 1u << 1,
+  kFlagMobileDataEnabled = 1u << 2,
+  kFlagCellularActive = 1u << 3,
+  kSimReady = 2,
+  kSimLocked = 3,
+  kTech2G = 1,
+  kTech3G = 2,
+  kTech4G = 3,
+  kTech5G = 4,
+  kServiceInService = 0,
+};
 
-static const uint8_t kSimReady = 2;
-static const uint8_t kSimLocked = 3;
-static const uint8_t kTech2G = 1;
-static const uint8_t kTech3G = 2;
-static const uint8_t kTech4G = 3;
-static const uint8_t kTech5G = 4;
-static const uint8_t kServiceInService = 0;
-
-// Must match kernel/cellular.h wire layout exactly.
 struct __attribute__((packed)) SimSlot {
-  uint8_t present;
-  uint8_t sim_state;
-  uint8_t signal_level;
-  uint8_t network_tech;
-  uint8_t service_state;
-  uint8_t roaming;
-  uint8_t is_data_sim;
-  uint8_t reserved;
+  uint8_t present, sim_state, signal_level, network_tech;
+  uint8_t service_state, roaming, is_data_sim, reserved;
   int32_t dbm;
-  uint8_t carrier_len;
-  uint8_t pad[3];
+  uint8_t carrier_len, pad[3];
   char carrier[64];
 };
 _Static_assert(sizeof(struct SimSlot) == 80, "SimSlot layout");
 
 struct __attribute__((packed)) Report {
-  uint32_t version;
-  uint32_t flags;
-  uint32_t active_sim_count;
-  int32_t default_data_slot;
-  int32_t default_voice_slot;
+  uint32_t version, flags, active_sim_count;
+  int32_t default_data_slot, default_voice_slot;
   uint32_t reserved;
   struct SimSlot slots[2];
 };
 _Static_assert(sizeof(struct Report) == 184, "Report layout");
 
 struct __attribute__((packed)) Value {
-  uint32_t generation;
-  uint32_t zero;
+  uint32_t generation, zero;
   struct Report report;
 };
 _Static_assert(sizeof(struct Value) == 192, "net.idroid.cellular layout");
@@ -86,46 +64,6 @@ static struct Value g_state;
 static BOOL g_has_state = NO;
 static dispatch_queue_t g_raw_xpc_queue = nil;
 static NSMutableArray* g_raw_signal_peers = nil;
-
-static int default_slot_index(const struct Report* r) {
-  int ds = r->default_data_slot;
-  if (ds >= 0 && ds < 2 && r->slots[ds].present) return ds;
-  return r->slots[0].present ? 0 : (r->slots[1].present ? 1 : 0);
-}
-
-static xpc_object_t make_signal_event(const struct Value* v) {
-  if (!v) return NULL;
-  const struct SimSlot* s = &v->report.slots[default_slot_index(&v->report)];
-  BOOL airplane = (v->report.flags & kFlagAirplaneMode) != 0;
-  BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
-  int bars = inService ? (int)s->signal_level : 0;
-
-  // Private CoreTelephony raw indicator dictionary keys observed in iOS 27.2.1
-  // SpringBoard / ControlCenterUI (see docs/cellular-architecture.md).
-  xpc_object_t ev = xpc_dictionary_create(NULL, NULL, 0);
-  xpc_dictionary_set_string(ev, "kEvent", "kCTEventIndicatorSignalStrength");
-  xpc_object_t info = xpc_dictionary_create(NULL, NULL, 0);
-  xpc_dictionary_set_int64(info, "kCTIndicatorsGradedSignalStrength", bars);
-  xpc_dictionary_set_int64(info, "kCTIndicatorsSignalStrengthDisplayValue", bars);
-  xpc_dictionary_set_int64(info, "kCTIndicatorsSignalStrengthMaxDisplayValue", 4);
-  xpc_dictionary_set_int64(info, "kCTIndicatorsRawSignalStrength", s->dbm);
-  xpc_dictionary_set_value(ev, "kCTEventInfo", info);
-  return ev;
-}
-
-static void broadcast_raw_signal_update(const struct Value* v) {
-  if (!v || !g_raw_xpc_queue) return;
-  struct Value copy = *v;
-  dispatch_async(g_raw_xpc_queue, ^{
-    if (!g_raw_signal_peers || g_raw_signal_peers.count == 0) return;
-    xpc_object_t ev = make_signal_event(&copy);
-    if (!ev) return;
-    for (id obj in [g_raw_signal_peers copy]) {
-      xpc_connection_t peer = (xpc_connection_t)obj;
-      xpc_connection_send_message(peer, ev);
-    }
-  });
-}
 
 static NSString* g_sim_ready = @"kCTSIMSupportSIMStatusReady";
 static NSString* g_sim_absent = @"kCTSIMSupportSIMStatusNotInserted";
@@ -139,26 +77,63 @@ static NSString* g_rat_lte = @"CTRadioAccessTechnologyLTE";
 static NSString* g_rat_3g = @"CTRadioAccessTechnologyWCDMA";
 static NSString* g_rat_2g = @"CTRadioAccessTechnologyEdge";
 
-static NSString* ct_const(void* ct, const char* sym, NSString* fallback) {
-  if (ct) {
-    CFStringRef* p = (CFStringRef*)dlsym(ct, sym);
-    if (p && *p) return (__bridge NSString*)(*p);
+static void load_ct_constants(void* ct) {
+  if (!ct) return;
+  struct { NSString** dst; const char* sym; } kMap[] = {
+      {&g_sim_ready, "kCTSIMSupportSIMStatusReady"},
+      {&g_sim_absent, "kCTSIMSupportSIMStatusNotInserted"},
+      {&g_sim_locked, "kCTSIMSupportSIMStatusPINLocked"},
+      {&g_sim_not_ready, "kCTSIMSupportSIMStatusNotReady"},
+      {&g_reg_home, "kCTRegistrationStatusRegisteredHome"},
+      {&g_reg_roam, "kCTRegistrationStatusRegisteredRoaming"},
+      {&g_reg_none, "kCTRegistrationStatusNotRegistered"},
+      {&g_rat_nr, "CTRadioAccessTechnologyNR"},
+      {&g_rat_lte, "CTRadioAccessTechnologyLTE"},
+      {&g_rat_3g, "CTRadioAccessTechnologyWCDMA"},
+      {&g_rat_2g, "CTRadioAccessTechnologyEdge"},
+  };
+  for (size_t i = 0; i < sizeof(kMap) / sizeof(kMap[0]); i++) {
+    CFStringRef* p = (CFStringRef*)dlsym(ct, kMap[i].sym);
+    if (p && *p) *kMap[i].dst = (__bridge NSString*)(*p);
   }
-  return fallback;
 }
 
-static void load_ct_constants(void* ct) {
-  g_sim_ready = ct_const(ct, "kCTSIMSupportSIMStatusReady", g_sim_ready);
-  g_sim_absent = ct_const(ct, "kCTSIMSupportSIMStatusNotInserted", g_sim_absent);
-  g_sim_locked = ct_const(ct, "kCTSIMSupportSIMStatusPINLocked", g_sim_locked);
-  g_sim_not_ready = ct_const(ct, "kCTSIMSupportSIMStatusNotReady", g_sim_not_ready);
-  g_reg_home = ct_const(ct, "kCTRegistrationStatusRegisteredHome", g_reg_home);
-  g_reg_roam = ct_const(ct, "kCTRegistrationStatusRegisteredRoaming", g_reg_roam);
-  g_reg_none = ct_const(ct, "kCTRegistrationStatusNotRegistered", g_reg_none);
-  g_rat_nr = ct_const(ct, "CTRadioAccessTechnologyNR", g_rat_nr);
-  g_rat_lte = ct_const(ct, "CTRadioAccessTechnologyLTE", g_rat_lte);
-  g_rat_3g = ct_const(ct, "CTRadioAccessTechnologyWCDMA", g_rat_3g);
-  g_rat_2g = ct_const(ct, "CTRadioAccessTechnologyEdge", g_rat_2g);
+static int default_slot_index(const struct Report* r) {
+  int ds = r->default_data_slot;
+  if (ds >= 0 && ds < 2 && r->slots[ds].present) return ds;
+  return r->slots[0].present ? 0 : (r->slots[1].present ? 1 : 0);
+}
+
+static BOOL slot_in_service(const struct SimSlot* s, const struct Report* r) {
+  return s->present && s->service_state == kServiceInService && !(r->flags & kFlagAirplaneMode);
+}
+
+static xpc_object_t make_signal_event(const struct Value* v) {
+  if (!v) return NULL;
+  const struct SimSlot* s = &v->report.slots[default_slot_index(&v->report)];
+  int bars = slot_in_service(s, &v->report) ? (int)s->signal_level : 0;
+  xpc_object_t ev = xpc_dictionary_create(NULL, NULL, 0);
+  xpc_object_t info = xpc_dictionary_create(NULL, NULL, 0);
+  xpc_dictionary_set_string(ev, "kEvent", "kCTEventIndicatorSignalStrength");
+  xpc_dictionary_set_int64(info, "kCTIndicatorsGradedSignalStrength", bars);
+  xpc_dictionary_set_int64(info, "kCTIndicatorsSignalStrengthDisplayValue", bars);
+  xpc_dictionary_set_int64(info, "kCTIndicatorsSignalStrengthMaxDisplayValue", 4);
+  xpc_dictionary_set_int64(info, "kCTIndicatorsRawSignalStrength", s->dbm);
+  xpc_dictionary_set_value(ev, "kCTEventInfo", info);
+  return ev;
+}
+
+static void broadcast_raw_signal_update(const struct Value* v) {
+  if (!v || !g_raw_xpc_queue) return;
+  struct Value copy = *v;
+  dispatch_async(g_raw_xpc_queue, ^{
+    if (!g_raw_signal_peers.count) return;
+    xpc_object_t ev = make_signal_event(&copy);
+    if (!ev) return;
+    for (id obj in [g_raw_signal_peers copy]) {
+      xpc_connection_send_message((xpc_connection_t)obj, ev);
+    }
+  });
 }
 
 static BOOL read_cellular(struct Value* v) {
@@ -204,47 +179,38 @@ static NSString* rat_of(uint8_t tech) {
 
 static NSString* sim_status_of(const struct SimSlot* s) {
   if (!s->present) return g_sim_absent;
-  if (s->sim_state == kSimReady) return g_sim_ready;
-  if (s->sim_state == kSimLocked) return g_sim_locked;
-  return g_sim_not_ready;
+  return s->sim_state == kSimReady ? g_sim_ready : (s->sim_state == kSimLocked ? g_sim_locked : g_sim_not_ready);
+}
+
+static NSString* reg_status_of(const struct SimSlot* s, const struct Report* r) {
+  return !slot_in_service(s, r) ? g_reg_none : (s->roaming ? g_reg_roam : g_reg_home);
 }
 
 static NSError* unsupported_error(SEL sel) {
   return [NSError errorWithDomain:NSPOSIXErrorDomain
                              code:ENOTSUP
-                         userInfo:@{
-                           NSLocalizedDescriptionKey:
-                               [NSString stringWithFormat:@"idroid-cellular: unsupported selector %@",
-                                                          NSStringFromSelector(sel)]
-                         }];
+                         userInfo:@{NSLocalizedDescriptionKey:
+                             [NSString stringWithFormat:@"idroid-cellular: unsupported selector %@",
+                                                        NSStringFromSelector(sel)]}];
 }
 
 static void safe_kvc(id obj, id value, NSString* key) {
   if (!obj || !value || !key) return;
-  @try {
-    [obj setValue:value forKey:key];
-  } @catch (NSException* e) {
-    (void)e;
-  }
+  @try { [obj setValue:value forKey:key]; } @catch (NSException* e) { (void)e; }
 }
 
 static id make_context(int slot_idx, const struct SimSlot* s, const struct Report* r) {
   Class cls = NSClassFromString(@"CTXPCServiceSubscriptionContext");
   if (!cls) return nil;
-  id ctx = nil;
+  NSInteger slotID = (slot_idx == 0) ? 1 : 2;
   SEL initSel = NSSelectorFromString(@"initWithSlot:");
-  if ([cls instancesRespondToSelector:initSel]) {
-    NSInteger slotID = (slot_idx == 0) ? 1 : 2;
-    id raw = [cls alloc];
-    ctx = ((id (*)(id, SEL, NSInteger))objc_msgSend)(raw, initSel, slotID);
-  }
-  if (!ctx) ctx = [[cls alloc] init];
+  id ctx = [cls instancesRespondToSelector:initSel]
+               ? ((id (*)(id, SEL, NSInteger))objc_msgSend)([cls alloc], initSel, slotID)
+               : [[cls alloc] init];
   if (!ctx) return nil;
-
   NSString* carrier = carrier_of(s);
-  NSString* label = carrier.length ? carrier : [NSString stringWithFormat:@"SIM %d", slot_idx + 1];
-  safe_kvc(ctx, @((slot_idx == 0) ? 1 : 2), @"slotID");
-  safe_kvc(ctx, label, @"label");
+  safe_kvc(ctx, @(slotID), @"slotID");
+  safe_kvc(ctx, carrier.length ? carrier : [NSString stringWithFormat:@"SIM %d", slot_idx + 1], @"label");
   safe_kvc(ctx, [NSString stringWithFormat:@"idroid-slot-%d", slot_idx], @"labelID");
   safe_kvc(ctx, @(r->default_data_slot == slot_idx), @"userDataPreferred");
   safe_kvc(ctx, @(r->default_voice_slot == slot_idx), @"userDefaultVoice");
@@ -257,14 +223,8 @@ static NSInteger slot_index_from_context(id ctx) {
   if (!ctx) return 0;
   @try {
     id v = [ctx valueForKey:@"slotID"];
-    if ([v respondsToSelector:@selector(integerValue)]) {
-      NSInteger sid = [v integerValue];
-      if (sid == 2) return 1;
-      if (sid == 1) return 0;
-    }
-  } @catch (NSException* e) {
-    (void)e;
-  }
+    if ([v respondsToSelector:@selector(integerValue)] && [v integerValue] == 2) return 1;
+  } @catch (NSException* e) { (void)e; }
   return 0;
 }
 
@@ -273,60 +233,43 @@ static NSInteger slot_from_request(id req, const struct Report* r) {
     @try {
       id ctx = [req valueForKey:@"context"];
       if (ctx) return slot_index_from_context(ctx);
-    } @catch (NSException* e) {
-      (void)e;
-    }
+    } @catch (NSException* e) { (void)e; }
   }
-  return (r->default_data_slot == 1) ? 1 : 0;
+  return default_slot_index(r);
 }
 
-static id make_response(NSString* respClsName, NSString* initSelName, id arg) {
+static id make_response(NSString* clsName, NSString* selName, id arg) {
   if (!arg) return nil;
-  Class respCls = NSClassFromString(respClsName);
-  if (!respCls) return nil;
-  SEL sel = NSSelectorFromString(initSelName);
-  if (![respCls instancesRespondToSelector:sel]) return nil;
-  id raw = [respCls alloc];
-  return ((id (*)(id, SEL, id))objc_msgSend)(raw, sel, arg);
+  Class cls = NSClassFromString(clsName);
+  SEL sel = NSSelectorFromString(selName);
+  if (!cls || ![cls instancesRespondToSelector:sel]) return nil;
+  return ((id (*)(id, SEL, id))objc_msgSend)([cls alloc], sel, arg);
 }
 
-static id make_subscription_info(const struct Report* r) {
-  Class infoCls = NSClassFromString(@"CTXPCServiceSubscriptionInfo");
-  if (!infoCls) return nil;
-  id info = [[infoCls alloc] init];
+static id make_contexts_object(const struct Report* r, BOOL infoMode) {
+  Class cls = NSClassFromString(infoMode ? @"CTXPCServiceSubscriptionInfo" : @"CTXPCContexts");
+  if (!cls) return nil;
+  id obj = [[cls alloc] init];
   NSMutableArray* all = [NSMutableArray array];
-  NSMutableArray* inUse = [NSMutableArray array];
+  NSMutableArray* inUse = infoMode ? [NSMutableArray array] : nil;
+  id dataCtx = nil, voiceCtx = nil;
   for (int i = 0; i < 2; i++) {
     if (!r->slots[i].present) continue;
     id ctx = make_context(i, &r->slots[i], r);
     if (!ctx) continue;
     [all addObject:ctx];
-    if (r->slots[i].sim_state == kSimReady) [inUse addObject:ctx];
-  }
-  safe_kvc(info, all, @"subscriptions");
-  safe_kvc(info, inUse, @"subscriptionsInUse");
-  safe_kvc(info, all, @"subscriptionsValid");
-  return info;
-}
-
-static id make_active_contexts(const struct Report* r) {
-  Class cls = NSClassFromString(@"CTXPCContexts");
-  if (!cls) return nil;
-  id obj = [[cls alloc] init];
-  NSMutableArray* subs = [NSMutableArray array];
-  id dataCtx = nil;
-  id voiceCtx = nil;
-  for (int i = 0; i < 2; i++) {
-    if (!r->slots[i].present) continue;
-    id ctx = make_context(i, &r->slots[i], r);
-    if (!ctx) continue;
-    [subs addObject:ctx];
+    if (inUse && r->slots[i].sim_state == kSimReady) [inUse addObject:ctx];
     if (r->default_data_slot == i) dataCtx = ctx;
     if (r->default_voice_slot == i) voiceCtx = ctx;
   }
-  safe_kvc(obj, subs, @"subscriptions");
-  if (dataCtx) safe_kvc(obj, dataCtx, @"dataPreferred");
-  if (voiceCtx) safe_kvc(obj, voiceCtx, @"voicePreferred");
+  safe_kvc(obj, all, @"subscriptions");
+  if (infoMode) {
+    safe_kvc(obj, inUse, @"subscriptionsInUse");
+    safe_kvc(obj, all, @"subscriptionsValid");
+  } else {
+    safe_kvc(obj, dataCtx, @"dataPreferred");
+    safe_kvc(obj, voiceCtx, @"voicePreferred");
+  }
   return obj;
 }
 
@@ -334,11 +277,8 @@ static id make_signal_strength(const struct SimSlot* s, const struct Report* r) 
   Class cls = NSClassFromString(@"CTSignalStrengthInfo");
   if (!cls) return nil;
   id obj = [[cls alloc] init];
-  BOOL airplane = r && (r->flags & kFlagAirplaneMode) != 0;
-  int bars = (s->present && s->service_state == kServiceInService && !airplane)
-                 ? (int)s->signal_level : 0;
-  if (bars < 0) bars = 0;
-  if (bars > 4) bars = 4;
+  int bars = slot_in_service(s, r) ? (int)s->signal_level : 0;
+  bars = bars < 0 ? 0 : (bars > 4 ? 4 : bars);
   safe_kvc(obj, @(bars), @"bars");
   safe_kvc(obj, @(bars), @"displayBars");
   safe_kvc(obj, @(4), @"maxDisplayBars");
@@ -349,10 +289,8 @@ static id make_display_status(const struct SimSlot* s, const struct Report* r) {
   Class cls = NSClassFromString(@"CTRegistrationDisplayStatus");
   if (!cls) return nil;
   id obj = [[cls alloc] init];
-  BOOL airplane = (r->flags & kFlagAirplaneMode) != 0;
-  BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
-  NSString* status = !inService ? g_reg_none : s->roaming ? g_reg_roam : g_reg_home;
-  safe_kvc(obj, status, @"registrationDisplayStatus");
+  BOOL inService = slot_in_service(s, r);
+  safe_kvc(obj, reg_status_of(s, r), @"registrationDisplayStatus");
   safe_kvc(obj, @(s->present && s->sim_state == kSimReady), @"isRegistrationForcedHome");
   safe_kvc(obj, @(inService && !s->roaming), @"isInHomeCountry");
   safe_kvc(obj, @(NO), @"isSatelliteSystem");
@@ -363,39 +301,52 @@ static id make_data_status(const struct Report* r, const struct SimSlot* s) {
   Class cls = NSClassFromString(@"CTDataStatus");
   if (!cls) return nil;
   id obj = [[cls alloc] init];
-  BOOL attached = s->present && s->sim_state == kSimReady && s->service_state == kServiceInService &&
-                  !(r->flags & kFlagAirplaneMode);
+  BOOL attached = s->sim_state == kSimReady && slot_in_service(s, r);
   BOOL dataOn = (r->flags & kFlagMobileDataEnabled) != 0;
-  BOOL active = attached && dataOn && s->is_data_sim && (r->flags & kFlagCellularActive);
+  int ind = 0, rt = 0;
+  switch (s->network_tech) {
+    case kTech5G: ind = 12; rt = 10; break;
+    case kTech4G: ind = 7; rt = 7; break;
+    case kTech3G: ind = 4; rt = 3; break;
+    case kTech2G: ind = 2; rt = 2; break;
+  }
   safe_kvc(obj, @(attached), @"attached");
   safe_kvc(obj, @(attached && !s->roaming), @"inHomeCountry");
   safe_kvc(obj, @(s->roaming != 0), @"roamAllowed");
   safe_kvc(obj, @(s->is_data_sim != 0), @"dataSim");
   safe_kvc(obj, @(attached && dataOn), @"cellularDataPossible");
-  safe_kvc(obj, @(active), @"dataPlanSignalingReductionOverride");
-  int indicator = 0;
-  int radioTech = 0;
-  switch (s->network_tech) {
-    case kTech5G: indicator = 12; radioTech = 10; break;  // NR
-    case kTech4G: indicator = 7; radioTech = 7; break;    // LTE
-    case kTech3G: indicator = 4; radioTech = 3; break;    // 3G
-    case kTech2G: indicator = 2; radioTech = 2; break;    // EDGE
-    default: indicator = 0; radioTech = 0; break;
-  }
-  safe_kvc(obj, @(indicator), @"indicator");
-  safe_kvc(obj, @(radioTech), @"radioTechnology");
+  safe_kvc(obj, @(attached && dataOn && s->is_data_sim && (r->flags & kFlagCellularActive)),
+           @"dataPlanSignalingReductionOverride");
+  safe_kvc(obj, @(ind), @"indicator");
+  safe_kvc(obj, @(rt), @"radioTechnology");
   safe_kvc(obj, @(0), @"reason");
   return obj;
 }
 
+static void notify0(id proxy, NSSet<NSString*>* sels, NSString* name) {
+  if (![sels containsObject:name]) return;
+  SEL s = NSSelectorFromString(name);
+  if ([proxy respondsToSelector:s]) ((void (*)(id, SEL))objc_msgSend)(proxy, s);
+}
+
+static void notify1(id proxy, NSSet<NSString*>* sels, NSString* name, id arg) {
+  if (!arg || ![sels containsObject:name]) return;
+  SEL s = NSSelectorFromString(name);
+  if ([proxy respondsToSelector:s]) ((void (*)(id, SEL, id))objc_msgSend)(proxy, s, arg);
+}
+
+static void notify2(id proxy, NSSet<NSString*>* sels, NSString* name, id a1, id a2) {
+  if (!a1 || !a2 || ![sels containsObject:name]) return;
+  SEL s = NSSelectorFromString(name);
+  if ([proxy respondsToSelector:s]) ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, a1, a2);
+}
+
 static Protocol* find_delegate_protocol(void) {
-  static const char* const kCandidates[] = {
-      "CoreTelephonyClientDelegateProxyInterface",
-      "CTXPCServiceClientInterface",
-      "CoreTelephonyClientDelegate",
-  };
-  for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); i++) {
-    Protocol* p = NSProtocolFromString([NSString stringWithUTF8String:kCandidates[i]]);
+  const char* const kNames[] = {"CoreTelephonyClientDelegateProxyInterface",
+                                "CTXPCServiceClientInterface",
+                                "CoreTelephonyClientDelegate"};
+  for (size_t i = 0; i < 3; i++) {
+    Protocol* p = NSProtocolFromString([NSString stringWithUTF8String:kNames[i]]);
     if (p) return p;
   }
   return nil;
@@ -423,97 +374,47 @@ static Protocol* find_delegate_protocol(void) {
 
 - (BOOL)listener:(NSXPCListener*)listener shouldAcceptNewConnection:(NSXPCConnection*)conn {
   (void)listener;
-  Protocol* ifaceProto = NSProtocolFromString(@"CTXPCServiceInterface");
-  if (ifaceProto) conn.exportedInterface = [NSXPCInterface interfaceWithProtocol:ifaceProto];
+  Protocol* iface = NSProtocolFromString(@"CTXPCServiceInterface");
+  if (iface) conn.exportedInterface = [NSXPCInterface interfaceWithProtocol:iface];
   if (_delegateProto) conn.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:_delegateProto];
   conn.exportedObject = self;
-
   __weak typeof(self) weakSelf = self;
   __weak NSXPCConnection* weakConn = conn;
   conn.invalidationHandler = ^{
-    typeof(self) strongSelf = weakSelf;
-    NSXPCConnection* strongConn = weakConn;
-    if (!strongSelf || !strongConn) return;
-    dispatch_async(strongSelf->_queue, ^{
-      [strongSelf->_clients removeObject:strongConn];
-      [strongSelf->_clientSels removeObjectForKey:strongConn];
+    typeof(self) ss = weakSelf;
+    NSXPCConnection* sc = weakConn;
+    if (!ss || !sc) return;
+    dispatch_async(ss->_queue, ^{
+      [ss->_clients removeObject:sc];
+      [ss->_clientSels removeObjectForKey:sc];
     });
   };
-  dispatch_async(_queue, ^{
-    [self->_clients addObject:conn];
-  });
+  dispatch_async(_queue, ^{ [self->_clients addObject:conn]; });
   [conn resume];
   return YES;
 }
 
 - (void)pushStateToConnection:(NSXPCConnection*)conn selectors:(NSSet<NSString*>*)sels {
-  if (!conn || !_delegateProto) return;
   struct Value v;
-  if (!snapshot_state(&v)) return;
-  id proxy = [conn remoteObjectProxyWithErrorHandler:^(NSError* err) {
-    (void)err;
-  }];
+  if (!conn || !_delegateProto || !snapshot_state(&v)) return;
+  id proxy = [conn remoteObjectProxyWithErrorHandler:^(NSError* err) { (void)err; }];
   if (!proxy) return;
-
-  if ([sels containsObject:@"activeSubscriptionsDidChange"]) {
-    SEL s = NSSelectorFromString(@"activeSubscriptionsDidChange");
-    if ([proxy respondsToSelector:s]) ((void (*)(id, SEL))objc_msgSend)(proxy, s);
-  }
-  if ([sels containsObject:@"subscriptionInfoDidChange"]) {
-    SEL s = NSSelectorFromString(@"subscriptionInfoDidChange");
-    if ([proxy respondsToSelector:s]) ((void (*)(id, SEL))objc_msgSend)(proxy, s);
-  }
-  if ([sels containsObject:@"dualSimCapabilityDidChange"]) {
-    SEL s = NSSelectorFromString(@"dualSimCapabilityDidChange");
-    if ([proxy respondsToSelector:s]) ((void (*)(id, SEL))objc_msgSend)(proxy, s);
-  }
+  notify0(proxy, sels, @"activeSubscriptionsDidChange");
+  notify0(proxy, sels, @"subscriptionInfoDidChange");
+  notify0(proxy, sels, @"dualSimCapabilityDidChange");
   for (int i = 0; i < 2; i++) {
     const struct SimSlot* slot = &v.report.slots[i];
-    if (!slot->present) continue;
-    id ctx = make_context(i, slot, &v.report);
+    id ctx = slot->present ? make_context(i, slot, &v.report) : nil;
     if (!ctx) continue;
-    if ([sels containsObject:@"simStatusDidChange:status:"]) {
-      SEL s = NSSelectorFromString(@"simStatusDidChange:status:");
-      if ([proxy respondsToSelector:s])
-        ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, sim_status_of(slot));
-    }
-    if ([sels containsObject:@"servingNetworkChanged:"]) {
-      SEL s = NSSelectorFromString(@"servingNetworkChanged:");
-      if ([proxy respondsToSelector:s])
-        ((void (*)(id, SEL, id))objc_msgSend)(proxy, s, ctx);
-    }
-    if ([sels containsObject:@"operatorNameChanged:name:"]) {
-      SEL s = NSSelectorFromString(@"operatorNameChanged:name:");
-      if ([proxy respondsToSelector:s])
-        ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, carrier_of(slot));
-    }
-    if ([sels containsObject:@"signalStrengthChanged:info:"]) {
-      SEL s = NSSelectorFromString(@"signalStrengthChanged:info:");
-      id info = make_signal_strength(slot, &v.report);
-      if (info && [proxy respondsToSelector:s])
-        ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, info);
-    }
-    if ([sels containsObject:@"displayStatusChanged:status:"]) {
-      SEL s = NSSelectorFromString(@"displayStatusChanged:status:");
-      id ds = make_display_status(slot, &v.report);
-      if (ds && [proxy respondsToSelector:s])
-        ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, ds);
-    }
-    if ([sels containsObject:@"dataStatus:dataStatusInfo:"]) {
-      SEL s = NSSelectorFromString(@"dataStatus:dataStatusInfo:");
-      id ds = make_data_status(&v.report, slot);
-      if (ds && [proxy respondsToSelector:s])
-        ((void (*)(id, SEL, id, id))objc_msgSend)(proxy, s, ctx, ds);
-    }
-    if ([sels containsObject:@"currentDataSimChanged:"] && v.report.default_data_slot == i) {
-      SEL s = NSSelectorFromString(@"currentDataSimChanged:");
-      if ([proxy respondsToSelector:s])
-        ((void (*)(id, SEL, id))objc_msgSend)(proxy, s, ctx);
-    }
-    if ([sels containsObject:@"preferredDataSimChanged:"] && v.report.default_data_slot == i) {
-      SEL s = NSSelectorFromString(@"preferredDataSimChanged:");
-      if ([proxy respondsToSelector:s])
-        ((void (*)(id, SEL, id))objc_msgSend)(proxy, s, ctx);
+    notify2(proxy, sels, @"simStatusDidChange:status:", ctx, sim_status_of(slot));
+    notify1(proxy, sels, @"servingNetworkChanged:", ctx);
+    notify2(proxy, sels, @"operatorNameChanged:name:", ctx, carrier_of(slot));
+    notify2(proxy, sels, @"signalStrengthChanged:info:", ctx, make_signal_strength(slot, &v.report));
+    notify2(proxy, sels, @"displayStatusChanged:status:", ctx, make_display_status(slot, &v.report));
+    notify2(proxy, sels, @"dataStatus:dataStatusInfo:", ctx, make_data_status(&v.report, slot));
+    if (v.report.default_data_slot == i) {
+      notify1(proxy, sels, @"currentDataSimChanged:", ctx);
+      notify1(proxy, sels, @"preferredDataSimChanged:", ctx);
     }
   }
 }
@@ -522,106 +423,73 @@ static Protocol* find_delegate_protocol(void) {
   dispatch_async(_queue, ^{
     for (NSXPCConnection* conn in [self->_clients copy]) {
       NSSet<NSString*>* sels = [self->_clientSels objectForKey:conn];
-      if (sels && sels.count > 0) [self pushStateToConnection:conn selectors:sels];
+      if (sels.count) [self pushStateToConnection:conn selectors:sels];
     }
   });
 }
 
 // --- Read-only CoreTelephony handlers ---
 
-- (void)getSubscriptionInfo:(void (^)(id info, NSError* error))completion {
+- (void)getSubscriptionInfo:(void (^)(id, NSError*))completion {
   struct Value v;
   if (!snapshot_state(&v)) {
     if (completion) completion(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT userInfo:nil]);
     return;
   }
-  if (completion) completion(make_subscription_info(&v.report), nil);
+  if (completion) completion(make_contexts_object(&v.report, YES), nil);
 }
 
-- (void)getActiveContexts:(void (^)(id contexts, NSError* error))completion {
+- (void)getActiveContexts:(void (^)(id, NSError*))completion {
   struct Value v;
   if (!snapshot_state(&v)) {
     if (completion) completion(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT userInfo:nil]);
     return;
   }
-  if (completion) completion(make_active_contexts(&v.report), nil);
+  if (completion) completion(make_contexts_object(&v.report, NO), nil);
 }
 
-- (void)getCurrentDataSubscriptionContext:(void (^)(id ctx, NSError* error))completion {
+- (void)getCurrentDataSubscriptionContext:(void (^)(id, NSError*))completion {
   struct Value v;
-  if (!snapshot_state(&v) || v.report.default_data_slot < 0 || v.report.default_data_slot > 1) {
-    if (completion) completion(nil, nil);
-    return;
-  }
-  int slot = v.report.default_data_slot;
-  if (completion) completion(make_context(slot, &v.report.slots[slot], &v.report), nil);
+  int slot = snapshot_state(&v) ? v.report.default_data_slot : -1;
+  if (completion) completion((slot >= 0 && slot < 2) ? make_context(slot, &v.report.slots[slot], &v.report) : nil, nil);
 }
 
-- (void)getPreferredDataSubscriptionContext:(void (^)(id ctx, NSError* error))completion {
+- (void)getPreferredDataSubscriptionContext:(void (^)(id, NSError*))completion {
   [self getCurrentDataSubscriptionContext:completion];
 }
 
-- (void)getUserDefaultVoiceSubscriptionContext:(void (^)(id ctx, NSError* error))completion {
+- (void)getUserDefaultVoiceSubscriptionContext:(void (^)(id, NSError*))completion {
   struct Value v;
-  if (!snapshot_state(&v) || v.report.default_voice_slot < 0 || v.report.default_voice_slot > 1) {
-    if (completion) completion(nil, nil);
-    return;
-  }
-  int slot = v.report.default_voice_slot;
-  if (completion) completion(make_context(slot, &v.report.slots[slot], &v.report), nil);
+  int slot = snapshot_state(&v) ? v.report.default_voice_slot : -1;
+  if (completion) completion((slot >= 0 && slot < 2) ? make_context(slot, &v.report.slots[slot], &v.report) : nil, nil);
 }
 
-- (void)getSIMStatus:(id)ctx completion:(void (^)(NSString* status, NSError* error))completion {
+- (void)getSIMStatus:(id)ctx completion:(void (^)(NSString*, NSError*))completion {
   struct Value v;
-  if (!snapshot_state(&v)) {
-    if (completion) completion(g_sim_not_ready, nil);
-    return;
-  }
-  NSInteger idx = slot_index_from_context(ctx);
-  if (completion) completion(sim_status_of(&v.report.slots[idx]), nil);
+  if (completion) completion(snapshot_state(&v) ? sim_status_of(&v.report.slots[slot_index_from_context(ctx)]) : g_sim_not_ready, nil);
 }
 
-- (void)getSignalStrengthInfo:(id)ctx completion:(void (^)(id info, NSError* error))completion {
+- (void)getSignalStrengthInfo:(id)ctx completion:(void (^)(id, NSError*))completion {
   struct Value v;
-  if (!snapshot_state(&v)) {
-    if (completion) completion(nil, nil);
-    return;
-  }
-  NSInteger idx = slot_index_from_context(ctx);
-  if (completion) completion(make_signal_strength(&v.report.slots[idx], &v.report), nil);
+  if (completion) completion(snapshot_state(&v) ? make_signal_strength(&v.report.slots[slot_index_from_context(ctx)], &v.report) : nil, nil);
 }
 
-- (void)getDataStatus:(id)ctx completion:(void (^)(id status, NSError* error))completion {
+- (void)getDataStatus:(id)ctx completion:(void (^)(id, NSError*))completion {
   struct Value v;
-  if (!snapshot_state(&v)) {
-    if (completion) completion(nil, nil);
-    return;
-  }
-  NSInteger idx = slot_index_from_context(ctx);
-  if (completion) completion(make_data_status(&v.report, &v.report.slots[idx]), nil);
+  if (completion) completion(snapshot_state(&v) ? make_data_status(&v.report, &v.report.slots[slot_index_from_context(ctx)]) : nil, nil);
 }
 
-- (void)copyOperatorName:(id)ctx completion:(void (^)(NSString* name, NSError* error))completion {
+- (void)copyOperatorName:(id)ctx completion:(void (^)(NSString*, NSError*))completion {
   struct Value v;
-  if (!snapshot_state(&v)) {
-    if (completion) completion(@"", nil);
-    return;
-  }
-  NSInteger idx = slot_index_from_context(ctx);
-  if (completion) completion(carrier_of(&v.report.slots[idx]), nil);
+  if (completion) completion(snapshot_state(&v) ? carrier_of(&v.report.slots[slot_index_from_context(ctx)]) : @"", nil);
 }
 
-- (void)copyRadioAccessTechnology:(id)ctx completion:(void (^)(NSString* rat, NSError* error))completion {
+- (void)copyRadioAccessTechnology:(id)ctx completion:(void (^)(NSString*, NSError*))completion {
   struct Value v;
-  if (!snapshot_state(&v)) {
-    if (completion) completion(@"", nil);
-    return;
-  }
-  NSInteger idx = slot_index_from_context(ctx);
-  if (completion) completion(rat_of(v.report.slots[idx].network_tech), nil);
+  if (completion) completion(snapshot_state(&v) ? rat_of(v.report.slots[slot_index_from_context(ctx)].network_tech) : @"", nil);
 }
 
-- (void)registerForNotifications:(id)req completion:(void (^)(NSError* error))completion {
+- (void)registerForNotifications:(id)req completion:(void (^)(NSError*))completion {
   NSMutableSet<NSString*>* selSet = [NSMutableSet set];
   if ([req isKindOfClass:[NSArray class]]) {
     for (id item in (NSArray*)req) {
@@ -631,161 +499,78 @@ static Protocol* find_delegate_protocol(void) {
   }
   if (completion) completion(nil);
   NSXPCConnection* conn = [NSXPCConnection currentConnection];
-  if (conn && selSet.count > 0) {
+  if (conn && selSet.count) {
     dispatch_async(_queue, ^{
       NSSet<NSString*>* prev = [self->_clientSels objectForKey:conn];
-      NSSet<NSString*>* merged = prev ? [prev setByAddingObjectsFromSet:selSet] : selSet;
-      [self->_clientSels setObject:merged forKey:conn];
+      [self->_clientSels setObject:(prev ? [prev setByAddingObjectsFromSet:selSet] : selSet) forKey:conn];
       [self pushStateToConnection:conn selectors:selSet];
     });
   }
 }
 
-- (void)sendRequest:(id)req completionHandler:(void (^)(id response, NSError* error))completion {
-  NSString* clsName = req ? NSStringFromClass([req class]) : @"nil";
+- (void)sendRequest:(id)req completionHandler:(void (^)(id, NSError*))completion {
   struct Value v;
-  BOOL have = snapshot_state(&v);
-  NSInteger idx = have ? slot_from_request(req, &v.report) : 0;
-  if (idx < 0 || idx > 1) idx = 0;
-  if (!have) {
+  if (!snapshot_state(&v)) {
     if (completion) completion(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT userInfo:nil]);
     return;
   }
-  const struct SimSlot* s = &v.report.slots[idx];
-  BOOL airplane = (v.report.flags & kFlagAirplaneMode) != 0;
-  BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
-
-  if ([clsName isEqualToString:@"CTXPCGetSignalStrengthInfoRequest"]) {
-    id resp = make_response(@"CTXPCGetSignalStrengthInfoResponse", @"initWithSignalStrengthInfo:",
-                            make_signal_strength(s, &v.report));
-    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
-    return;
-  }
-  if ([clsName isEqualToString:@"CTXPCGetOperatorNameRequest"]) {
-    id resp = make_response(@"CTXPCGetOperatorNameResponse", @"initWithOperatorName:",
-                            carrier_of(s));
-    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
-    return;
-  }
-  if ([clsName isEqualToString:@"CTXPCGetRegistrationStatusRequest"]) {
-    NSString* st = !inService ? g_reg_none : s->roaming ? g_reg_roam : g_reg_home;
-    id resp = make_response(@"CTXPCGetRegistrationStatusResponse", @"initWithStatus:", st);
-    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
-    return;
-  }
-  if ([clsName isEqualToString:@"CTXPCGetRadioAccessTechnologyRequest"]) {
-    id resp = make_response(@"CTXPCGetRadioAccessTechnologyResponse", @"initWithRAT:",
-                            rat_of(s->network_tech));
-    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
-    return;
-  }
-  if ([clsName isEqualToString:@"CTXPCGetDefaultVoiceRequest"]) {
+  NSString* cls = req ? NSStringFromClass([req class]) : @"";
+  NSInteger idx = slot_from_request(req, &v.report);
+  const struct SimSlot* s = &v.report.slots[(idx == 1) ? 1 : 0];
+  id resp = nil;
+  if ([cls isEqualToString:@"CTXPCGetDefaultVoiceRequest"]) {
     int vs = v.report.default_voice_slot;
-    id ctx = (vs >= 0 && vs < 2 && v.report.slots[vs].present)
-                 ? make_context(vs, &v.report.slots[vs], &v.report)
-                 : nil;
-    id resp = ctx ? make_response(@"CTXPCGetDefaultVoiceResponse", @"initWithContext:", ctx) : nil;
-    if (completion) completion(resp, nil);
+    id ctx = (vs >= 0 && vs < 2 && v.report.slots[vs].present) ? make_context(vs, &v.report.slots[vs], &v.report) : nil;
+    if (completion) completion(ctx ? make_response(@"CTXPCGetDefaultVoiceResponse", @"initWithContext:", ctx) : nil, nil);
     return;
   }
-  if ([clsName isEqualToString:@"CTXPCSimStatusRequest"]) {
-    id resp = make_response(@"CTXPCSimCommonResultResponse", @"initWithResult:", sim_status_of(s));
-    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
-    return;
-  }
-  if ([clsName isEqualToString:@"CTXPCShortLabelRequest"]) {
+  if ([cls isEqualToString:@"CTXPCGetSignalStrengthInfoRequest"]) {
+    resp = make_response(@"CTXPCGetSignalStrengthInfoResponse", @"initWithSignalStrengthInfo:", make_signal_strength(s, &v.report));
+  } else if ([cls isEqualToString:@"CTXPCGetOperatorNameRequest"]) {
+    resp = make_response(@"CTXPCGetOperatorNameResponse", @"initWithOperatorName:", carrier_of(s));
+  } else if ([cls isEqualToString:@"CTXPCGetRegistrationStatusRequest"]) {
+    resp = make_response(@"CTXPCGetRegistrationStatusResponse", @"initWithStatus:", reg_status_of(s, &v.report));
+  } else if ([cls isEqualToString:@"CTXPCGetRadioAccessTechnologyRequest"]) {
+    resp = make_response(@"CTXPCGetRadioAccessTechnologyResponse", @"initWithRAT:", rat_of(s->network_tech));
+  } else if ([cls isEqualToString:@"CTXPCSimStatusRequest"]) {
+    resp = make_response(@"CTXPCSimCommonResultResponse", @"initWithResult:", sim_status_of(s));
+  } else if ([cls isEqualToString:@"CTXPCShortLabelRequest"]) {
     NSString* c = carrier_of(s);
-    NSString* shortLabel = c.length ? [c substringToIndex:1] : @"";
-    id resp = make_response(@"CTXPCSimCommonResultResponse", @"initWithResult:", shortLabel);
-    if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
-    return;
+    resp = make_response(@"CTXPCSimCommonResultResponse", @"initWithResult:", c.length ? [c substringToIndex:1] : @"");
   }
-  // Explicitly refuse unsupported device-identity (IMEI/MEID) and other requests.
-  if (completion) completion(nil, unsupported_error(_cmd));
+  if (completion) completion(resp, resp ? nil : unsupported_error(_cmd));
 }
 
-- (void)isUnconditionalCallForwardingActive:(id)ctx completion:(void (^)(BOOL active, NSError* error))completion {
-  (void)ctx;
-  if (completion) completion(NO, nil);
-}
+- (void)isUnconditionalCallForwardingActive:(id)c completion:(void (^)(BOOL, NSError*))cb { (void)c; if (cb) cb(NO, nil); }
+- (void)smartDataMode:(id)c completion:(void (^)(BOOL, NSError*))cb { (void)c; if (cb) cb(NO, nil); }
+- (void)isHighDataModeSupported:(id)c completion:(void (^)(BOOL, NSError*))cb { (void)c; if (cb) cb(NO, nil); }
+- (void)isLowDataModeSupported:(id)c completion:(void (^)(BOOL, NSError*))cb { (void)c; if (cb) cb(NO, nil); }
+- (void)context:(id)c canSetCapability:(id)cap completion:(void (^)(BOOL, NSError*))cb { (void)c; (void)cap; if (cb) cb(NO, nil); }
+- (void)context:(id)c getCapability:(id)cap completion:(void (^)(BOOL, id, NSError*))cb { (void)c; (void)cap; if (cb) cb(NO, nil, nil); }
+- (void)getPrivateNetworkSimInfoForContext:(id)c completion:(void (^)(id, NSError*))cb { (void)c; if (cb) cb(nil, nil); }
+- (void)getPrivateNetworkCapabilitiesForContext:(id)c completion:(void (^)(id, NSError*))cb { (void)c; if (cb) cb(nil, nil); }
+- (void)getCallCapabilities:(id)c completion:(void (^)(id, NSError*))cb { (void)c; if (cb) cb(nil, nil); }
+- (void)getStewieSupport:(void (^)(id, NSError*))cb { if (cb) cb(nil, unsupported_error(_cmd)); }
 
-- (void)smartDataMode:(id)ctx completion:(void (^)(BOOL active, NSError* error))completion {
-  (void)ctx;
-  if (completion) completion(NO, nil);
-}
-
-- (void)getStewieSupport:(void (^)(id support, NSError* error))completion {
-  if (completion) completion(nil, unsupported_error(_cmd));
-}
-
-- (void)getPrivateNetworkSimInfoForContext:(id)ctx completion:(void (^)(id info, NSError* error))completion {
-  (void)ctx;
-  if (completion) completion(nil, nil);
-}
-
-- (void)getPrivateNetworkCapabilitiesForContext:(id)ctx completion:(void (^)(id caps, NSError* error))completion {
-  (void)ctx;
-  if (completion) completion(nil, nil);
-}
-
-- (void)getCallCapabilities:(id)ctx completion:(void (^)(id caps, NSError* error))completion {
-  (void)ctx;
-  if (completion) completion(nil, nil);
-}
-
-- (void)context:(id)ctx getCapability:(id)cap completion:(void (^)(BOOL capable, id info, NSError* error))completion {
-  (void)ctx;
-  (void)cap;
-  if (completion) completion(NO, nil, nil);
-}
-
-- (void)context:(id)ctx canSetCapability:(id)cap completion:(void (^)(BOOL allowed, NSError* error))completion {
-  (void)ctx;
-  (void)cap;
-  if (completion) completion(NO, nil);
-}
-
-- (void)isHighDataModeSupported:(id)ctx completion:(void (^)(BOOL supported, NSError* error))completion {
-  (void)ctx;
-  if (completion) completion(NO, nil);
-}
-
-- (void)isLowDataModeSupported:(id)ctx completion:(void (^)(BOOL supported, NSError* error))completion {
-  (void)ctx;
-  if (completion) completion(NO, nil);
-}
-
-- (void)getCellularDataIsEnabled:(void (^)(BOOL enabled, NSError* error))completion {
+- (void)getCellularDataIsEnabled:(void (^)(BOOL, NSError*))cb {
   struct Value v;
-  BOOL on = snapshot_state(&v) && (v.report.flags & kFlagMobileDataEnabled) != 0;
-  if (completion) completion(on, nil);
+  if (cb) cb(snapshot_state(&v) && (v.report.flags & kFlagMobileDataEnabled) != 0, nil);
 }
 
-- (void)getDualSimCapability:(void (^)(NSInteger cap, NSError* error))completion {
+- (void)getDualSimCapability:(void (^)(NSInteger, NSError*))cb {
   struct Value v;
-  NSInteger cap = 0;
-  if (snapshot_state(&v)) {
-    cap = (v.report.active_sim_count >= 2) ? 2 : (v.report.active_sim_count == 1 ? 1 : 0);
-  }
-  if (completion) completion(cap, nil);
+  NSInteger cap = snapshot_state(&v) ? MIN(2, (NSInteger)v.report.active_sim_count) : 0;
+  if (cb) cb(cap < 0 ? 0 : cap, nil);
 }
 
-- (void)setAssertionForConnectionType:(int)type
-                               enable:(BOOL)enable
-                           completion:(void (^)(NSError* error))completion {
-  (void)type;
-  (void)enable;
-  if (completion) completion(unsupported_error(_cmd));
+- (void)setAssertionForConnectionType:(int)type enable:(BOOL)enable completion:(void (^)(NSError*))cb {
+  (void)type; (void)enable;
+  if (cb) cb(unsupported_error(_cmd));
 }
 
-- (void)setPacketContextActiveByServiceType:(id)svc
-                             connectionType:(id)type
-                                     active:(id)active
-                                 completion:(void (^)(id status, NSError* error))completion {
-  (void)svc;
-  (void)type;
-  (void)active;
-  if (completion) completion(nil, unsupported_error(_cmd));
+- (void)setPacketContextActiveByServiceType:(id)s connectionType:(id)t active:(id)a completion:(void (^)(id, NSError*))cb {
+  (void)s; (void)t; (void)a;
+  if (cb) cb(nil, unsupported_error(_cmd));
 }
 
 static NSMethodSignature* protocol_signature_for_selector(SEL sel) {
@@ -798,8 +583,7 @@ static NSMethodSignature* protocol_signature_for_selector(SEL sel) {
   });
   for (size_t i = 0; i < 3; i++) {
     if (!s_protos[i]) continue;
-    struct objc_method_description md =
-        protocol_getMethodDescription(s_protos[i], sel, YES, YES);
+    struct objc_method_description md = protocol_getMethodDescription(s_protos[i], sel, YES, YES);
     if (!md.types) md = protocol_getMethodDescription(s_protos[i], sel, NO, YES);
     if (md.types) return [NSMethodSignature signatureWithObjCTypes:md.types];
   }
@@ -809,35 +593,23 @@ static NSMethodSignature* protocol_signature_for_selector(SEL sel) {
 - (NSMethodSignature*)methodSignatureForSelector:(SEL)sel {
   NSMethodSignature* sig = [super methodSignatureForSelector:sel];
   if (sig) return sig;
-  NSMethodSignature* ps = protocol_signature_for_selector(sel);
-  if (ps) return ps;
-  // Fallback preserves exact arity so forwardInvocation: can invalidate the
-  // connection cleanly without guessing argument types or reading non-blocks.
+  sig = protocol_signature_for_selector(sel);
+  if (sig) return sig;
   NSString* name = NSStringFromSelector(sel);
-  NSUInteger colons = 0;
-  for (NSUInteger i = 0; i < name.length; i++) {
-    if ([name characterAtIndex:i] == ':') colons++;
-  }
   NSMutableString* types = [NSMutableString stringWithString:@"v@:"];
-  for (NSUInteger i = 0; i < colons; i++) [types appendString:@"@"];
+  for (NSUInteger i = 0; i < name.length; i++) {
+    if ([name characterAtIndex:i] == ':') [types appendString:@"@"];
+  }
   return [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
 }
 
 - (void)forwardInvocation:(NSInvocation*)inv {
-  (void)unsupported_error(inv.selector);
-  NSMethodSignature* protoSig = protocol_signature_for_selector(inv.selector);
-  if (protoSig && protoSig.numberOfArguments >= 3) {
-    NSUInteger lastIdx = protoSig.numberOfArguments - 1;
-    const char* lastType = [protoSig getArgumentTypeAtIndex:lastIdx];
-    // Verified one-way selector (no reply block).
-    if (!(lastType && lastType[0] == '@' && lastType[1] == '?')) {
-      return;
-    }
+  NSMethodSignature* ps = protocol_signature_for_selector(inv.selector);
+  if (ps && ps.numberOfArguments >= 3) {
+    const char* last = [ps getArgumentTypeAtIndex:ps.numberOfArguments - 1];
+    if (!(last && last[0] == '@' && last[1] == '?')) return;  // verified one-way selector
   }
-  // Never guess whether an object argument is NSError* vs a result object
-  // (e.g. NSString*). Invalidate the connection so callers without an explicit
-  // typed rejection handler fail immediately instead of receiving a wrong type
-  // or blocking forever.
+  // Never guess Block ABI / NSError* positions; invalidate cleanly instead.
   NSXPCConnection* conn = [NSXPCConnection currentConnection];
   if (conn) [conn invalidate];
 }
@@ -848,13 +620,8 @@ static void reader_loop(IdroidCellularService* service) {
   uint32_t seen_gen = 0;
   for (;;) {
     struct Value v;
-    BOOL ok = wait_cellular(seen_gen, 60000, &v);
-    if (!ok) {
-      if (errno == ENOENT || errno == EPERM) {
-        // Unsupported guest (e.g. Wi-Fi-only iPad) or unauthorized caller: exit
-        // cleanly (KeepAlive.SuccessfulExit=false prevents respawn spinning).
-        _exit(0);
-      }
+    if (!wait_cellular(seen_gen, 60000, &v)) {
+      if (errno == ENOENT || errno == EPERM) _exit(0);
       if (errno == ENOTSUP) {
         if (!read_cellular(&v)) {
           if (errno == ENOENT || errno == EPERM) _exit(0);
@@ -863,7 +630,6 @@ static void reader_loop(IdroidCellularService* service) {
         }
         sleep(1);
       } else {
-        // Back off briefly on unexpected errors so the loop never busy-spins.
         if (errno != EAGAIN && errno != EINTR) sleep(1);
         continue;
       }
@@ -890,22 +656,19 @@ static void start_raw_xpc_listener(void) {
     xpc_connection_t peer = (xpc_connection_t)event;
     xpc_connection_set_target_queue(peer, q);
     xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
-      xpc_type_t mtype = xpc_get_type(msg);
-      if (mtype == XPC_TYPE_ERROR) {
+      if (xpc_get_type(msg) == XPC_TYPE_ERROR) {
         [g_raw_signal_peers removeObject:peer];
         return;
       }
-      if (mtype != XPC_TYPE_DICTIONARY) return;
+      if (xpc_get_type(msg) != XPC_TYPE_DICTIONARY) return;
       xpc_object_t reply = xpc_dictionary_create_reply(msg);
       struct Value v;
       BOOL have = snapshot_state(&v);
-      const char* reqName = xpc_dictionary_get_string(msg, "kRequest");
-      if (reqName && strcmp(reqName, "kRegisterNotification") == 0) {
+      const char* req = xpc_dictionary_get_string(msg, "kRequest");
+      if (req && strcmp(req, "kRegisterNotification") == 0) {
         const char* evName = xpc_dictionary_get_string(msg, "kEvent");
         if (evName && strcmp(evName, "kCTEventIndicatorSignalStrength") == 0) {
-          if (![g_raw_signal_peers containsObject:peer]) {
-            [g_raw_signal_peers addObject:peer];
-          }
+          if (![g_raw_signal_peers containsObject:peer]) [g_raw_signal_peers addObject:peer];
           if (have) {
             xpc_object_t ev = make_signal_event(&v);
             if (ev) xpc_connection_send_message(peer, ev);
@@ -915,43 +678,34 @@ static void start_raw_xpc_listener(void) {
         return;
       }
       if (!reply) return;
-      if (have && reqName) {
+      if (have && req) {
         const struct SimSlot* s = &v.report.slots[default_slot_index(&v.report)];
         BOOL airplane = (v.report.flags & kFlagAirplaneMode) != 0;
-        BOOL inService = s->present && s->service_state == kServiceInService && !airplane;
+        BOOL inService = slot_in_service(s, &v.report);
         BOOL dataOn = (v.report.flags & kFlagMobileDataEnabled) != 0;
-        if (strcmp(reqName, "kRegistrationGetProperty") == 0) {
-          if (xpc_dictionary_get_value(msg, "kRegistrationStatus")) {
-            const char* st = (!inService ? g_reg_none : s->roaming ? g_reg_roam : g_reg_home).UTF8String;
-            xpc_dictionary_set_string(reply, "kRegistrationStatus", st);
-          }
-          if (xpc_dictionary_get_value(msg, "kRegistrationOperatorName")) {
+        if (strcmp(req, "kRegistrationGetProperty") == 0) {
+          if (xpc_dictionary_get_value(msg, "kRegistrationStatus"))
+            xpc_dictionary_set_string(reply, "kRegistrationStatus", reg_status_of(s, &v.report).UTF8String);
+          if (xpc_dictionary_get_value(msg, "kRegistrationOperatorName"))
             xpc_dictionary_set_string(reply, "kRegistrationOperatorName", carrier_of(s).UTF8String);
-          }
-          if (xpc_dictionary_get_value(msg, "kRegistrationIsDataAttached")) {
+          if (xpc_dictionary_get_value(msg, "kRegistrationIsDataAttached"))
             xpc_dictionary_set_bool(reply, "kRegistrationIsDataAttached", inService && dataOn);
-          }
-          if (xpc_dictionary_get_value(msg, "kRegistrationIsInHomeCountry")) {
+          if (xpc_dictionary_get_value(msg, "kRegistrationIsInHomeCountry"))
             xpc_dictionary_set_bool(reply, "kRegistrationIsInHomeCountry", s->present && !s->roaming);
-          }
-          if (xpc_dictionary_get_value(msg, "kRegistrationEmergencyCallBackMode")) {
+          if (xpc_dictionary_get_value(msg, "kRegistrationEmergencyCallBackMode"))
             xpc_dictionary_set_bool(reply, "kRegistrationEmergencyCallBackMode", false);
-          }
-        } else if (strcmp(reqName, "kPacketGetProperty") == 0) {
-          if (xpc_dictionary_get_value(msg, "kCellularDataEnabled")) {
+        } else if (strcmp(req, "kPacketGetProperty") == 0) {
+          if (xpc_dictionary_get_value(msg, "kCellularDataEnabled"))
             xpc_dictionary_set_bool(reply, "kCellularDataEnabled", dataOn);
-          }
-          if (xpc_dictionary_get_value(msg, "kCellularDataCapable")) {
+          if (xpc_dictionary_get_value(msg, "kCellularDataCapable"))
             xpc_dictionary_set_bool(reply, "kCellularDataCapable", v.report.active_sim_count > 0);
-          }
-          if (xpc_dictionary_get_value(msg, "kAirplaneMode")) {
+          if (xpc_dictionary_get_value(msg, "kAirplaneMode"))
             xpc_dictionary_set_bool(reply, "kAirplaneMode", airplane);
-          }
-        } else if (strcmp(reqName, "kSubscriberGetSimState") == 0) {
+        } else if (strcmp(req, "kSubscriberGetSimState") == 0) {
           xpc_dictionary_set_string(reply, "kSubscriberGetSimState", sim_status_of(s).UTF8String);
-        } else if (strcmp(reqName, "kRegistrationProviderName") == 0) {
+        } else if (strcmp(req, "kRegistrationProviderName") == 0) {
           xpc_dictionary_set_string(reply, "kRegistrationProviderName", carrier_of(s).UTF8String);
-        } else if (strcmp(reqName, "kGetDataStatus") == 0) {
+        } else if (strcmp(req, "kGetDataStatus") == 0) {
           xpc_dictionary_set_bool(reply, "kPacketContextAttached", inService && dataOn);
           xpc_dictionary_set_bool(reply, "kPacketContextRoamAllowed", s->roaming != 0);
         }
@@ -966,7 +720,6 @@ static void start_raw_xpc_listener(void) {
 int main(void) {
   @autoreleasepool {
     signal(SIGPIPE, SIG_IGN);
-
     struct Value initial;
     if (read_cellular(&initial) && initial.generation > 0) {
       pthread_mutex_lock(&g_state_mu);
@@ -974,21 +727,12 @@ int main(void) {
       g_has_state = YES;
       pthread_mutex_unlock(&g_state_mu);
     }
-
-    void* ct = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_NOW);
-    load_ct_constants(ct);
-
+    load_ct_constants(dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_NOW));
     IdroidCellularService* service = [[IdroidCellularService alloc] init];
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-      reader_loop(service);
-    });
-
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ reader_loop(service); });
     start_raw_xpc_listener();
-
-    // The SDK marks initWithMachServiceName: unavailable on iOS; daemons use it all the same.
     NSXPCListener* listener = ((NSXPCListener * (*)(id, SEL, NSString*))objc_msgSend)(
-        [NSXPCListener alloc], NSSelectorFromString(@"initWithMachServiceName:"),
-        kCellularServiceName);
+        [NSXPCListener alloc], NSSelectorFromString(@"initWithMachServiceName:"), kCellularServiceName);
     listener.delegate = service;
     [listener resume];
     [[NSRunLoop mainRunLoop] run];
