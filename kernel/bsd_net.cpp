@@ -3617,9 +3617,6 @@ Sys socket_linger(int fd, const uint64_t* a, bool get, bool ticks) {
   if (value.l_linger < 0 || value.l_linger > (ticks ? INT16_MAX : INT16_MAX / 100))
     return Sys::fail(d::err(EDOM));
   if (ticks) value.l_linger = (value.l_linger + 99) / 100;
-  // Publish before setsockopt so no peer process sharing this socket can begin
-  // a fast-path close under g_open_lock once positive SO_LINGER takes effect.
-  if (value.l_onoff && value.l_linger > 0) trap::note_linger_socket();
   return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value));
 }
 

@@ -1846,13 +1846,21 @@ struct DevSynthState {
 uint64_t g_dev_synth_next_group = 1;
 Lock g_dev_synth_lock;
 std::vector<DevSynthState> g_dev_synth;
-std::atomic<uint32_t> g_dev_synth_count{0};
-std::atomic<uint32_t> g_dev_synth_in_progress{0};
+// Combined count of active entries in g_dev_synth plus in-progress /dev registrations,
+// so dev_synth_drop() checks a single atomic word without a split-load race.
+std::atomic<uint32_t> g_dev_synth_active{0};
 
 struct DevSynthScope {
-  DevSynthScope() { g_dev_synth_in_progress.fetch_add(1, std::memory_order_acq_rel); }
-  ~DevSynthScope() { g_dev_synth_in_progress.fetch_sub(1, std::memory_order_release); }
+  DevSynthScope() { g_dev_synth_active.fetch_add(1, std::memory_order_acq_rel); }
+  ~DevSynthScope() { g_dev_synth_active.fetch_sub(1, std::memory_order_release); }
 };
+
+void adjust_dev_synth_active(size_t before, size_t after) {
+  if (after > before)
+    g_dev_synth_active.fetch_add(static_cast<uint32_t>(after - before), std::memory_order_release);
+  else if (before > after)
+    g_dev_synth_active.fetch_sub(static_cast<uint32_t>(before - after), std::memory_order_release);
+}
 
 DevSynthState* dev_synth_find(int fd) {
   for (auto& st : g_dev_synth)
@@ -1861,12 +1869,11 @@ DevSynthState* dev_synth_find(int fd) {
 }
 
 void dev_synth_drop(int fd) {
-  if (g_dev_synth_count.load(std::memory_order_acquire) == 0 &&
-      g_dev_synth_in_progress.load(std::memory_order_acquire) == 0)
-    return;
+  if (g_dev_synth_active.load(std::memory_order_acquire) == 0) return;
   Hold hold(g_dev_synth_lock);
+  const size_t before = g_dev_synth.size();
   std::erase_if(g_dev_synth, [fd](const DevSynthState& st) { return st.fd == fd; });
-  g_dev_synth_count.store(static_cast<uint32_t>(g_dev_synth.size()), std::memory_order_release);
+  adjust_dev_synth_active(before, g_dev_synth.size());
 }
 
 // The cursor belongs to the open file description, so a dup alias shares
@@ -1891,6 +1898,7 @@ void dev_synth_duplicated(int from, int to) {
   const bool is_dev = fd_guest_path(from, dir) && !strcmp(dir, "/dev");
   DevSynthScope scope;
   Hold hold(g_dev_synth_lock);
+  const size_t before = g_dev_synth.size();
   DevSynthState copy;
   bool have = false;
   if (DevSynthState* st = dev_synth_find(from)) {
@@ -1916,7 +1924,7 @@ void dev_synth_duplicated(int from, int to) {
   }
   std::erase_if(g_dev_synth, [to](const DevSynthState& st) { return st.fd == to; });
   if (have) g_dev_synth.push_back(copy);
-  g_dev_synth_count.store(static_cast<uint32_t>(g_dev_synth.size()), std::memory_order_release);
+  adjust_dev_synth_active(before, g_dev_synth.size());
 }
 
 // Serves synthetic entries starting at *index, advancing it past the ones
@@ -2073,8 +2081,9 @@ Sys do_getdirentries64(const uint64_t* a) {
     const bool have_stat = fstat(fd, &fst) == 0;
     DevSynthState* st = dev_synth_find(fd);
     if (st && (!have_stat || st->dev != fst.st_dev || st->ino != fst.st_ino)) {
+      const size_t before = g_dev_synth.size();
       std::erase_if(g_dev_synth, [fd](const DevSynthState& x) { return x.fd == fd; });
-      g_dev_synth_count.store(static_cast<uint32_t>(g_dev_synth.size()), std::memory_order_release);
+      adjust_dev_synth_active(before, g_dev_synth.size());
       st = nullptr;
     }
     if (st && st->active && st->host_eof >= 0 &&
@@ -2132,7 +2141,7 @@ Sys do_getdirentries64(const uint64_t* a) {
           fresh.ino = fst.st_ino;
           fresh.group = g_dev_synth_next_group++;
           g_dev_synth.push_back(fresh);
-          g_dev_synth_count.store(static_cast<uint32_t>(g_dev_synth.size()), std::memory_order_release);
+          g_dev_synth_active.fetch_add(1, std::memory_order_release);
           st = &g_dev_synth.back();
         }
         st->host_eof = lseek(fd, 0, SEEK_CUR);
@@ -2663,7 +2672,7 @@ void open_after_fork(bool child) {
     g_pending_pipe_dups.clear();
     g_opening = 0;
     g_execing = false;
-    g_dev_synth_in_progress.store(0, std::memory_order_relaxed);
+    g_dev_synth_active.store(static_cast<uint32_t>(g_dev_synth.size()), std::memory_order_relaxed);
   }
   g_dev_synth_lock.unlock();
   g_open_lock.unlock();
@@ -2764,7 +2773,6 @@ bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
-  g_has_linger = new (shm::alloc(sizeof(std::atomic<uint32_t>))) std::atomic<uint32_t>(0);
 }
 
 void reset_sync_after_fork() {
@@ -2790,20 +2798,6 @@ int close_guest_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(fd));
   fd_replaced(fd);
-  if (g_has_linger && g_has_linger->load(std::memory_order_acquire) == 0) {
-    Hold hold(g_open_lock);
-    if (fd >= 0 && fd == g_collector_fd) {
-      errno = EBADF;
-      return -1;
-    }
-    for (int pending : g_pending_opens) {
-      if (pending == fd) {
-        errno = EBADF;
-        return -1;
-      }
-    }
-    return close(fd);
-  }
   return change_fd(fd, [&] { return close(fd); });
 }
 
