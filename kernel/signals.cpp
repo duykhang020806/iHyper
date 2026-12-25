@@ -1314,10 +1314,11 @@ uint32_t live_threads(LiveThread* out, uint32_t max) {
 
 static void init_thread_host_fields(ThreadHost* th, uint64_t x18, uint64_t tpidr, int32_t tid,
                                     int32_t nice_delta, uint64_t base_user_us, uint64_t base_sys_us,
-                                    uint64_t base_cpu_ticks) {
+                                    uint64_t base_cpu_ticks, bool reused) {
   static std::atomic<uint64_t> g_next_thread_gen{1};
-  // Distinct monotonic Darwin thread IDs above Linux pid_max (4M) so pooled host pthreads
-  // never assign the same thread_selfid/THREAD_IDENTIFIER_INFO to consecutive guest threads.
+  // Distinct monotonic Darwin thread IDs above Linux pid_max (4M) for reused pooled hosts so
+  // consecutive guest threads never share thread_selfid/THREAD_IDENTIFIER_INFO while fresh
+  // threads keep their host TID.
   static std::atomic<uint64_t> g_next_guest_tid{uint64_t{1} << 24};
   memset(th, 0, offsetof(ThreadHost, fast_q));
   th->fast_uc.uc_mcontext.fault_address = 0;
@@ -1350,8 +1351,8 @@ static void init_thread_host_fields(ThreadHost* th, uint64_t x18, uint64_t tpidr
   th->cpu_register = cpu_topo::cpu_register(topo, cpu_topo::thread_cpu(topo, threads.fetch_add(1)));
   th->startup_lock = 0;
   th->unstarted = 0;
-  th->guest_tid = (tid == getpid()) ? static_cast<uint64_t>(tid)
-                                    : g_next_guest_tid.fetch_add(1, std::memory_order_relaxed);
+  th->guest_tid = reused ? g_next_guest_tid.fetch_add(1, std::memory_order_relaxed)
+                         : static_cast<uint64_t>(tid);
   th->base_user_us = base_user_us;
   th->base_sys_us = base_sys_us;
   th->base_cpu_ticks = base_cpu_ticks;
@@ -1376,7 +1377,7 @@ void thread_reprepare(ThreadHost* th, uint32_t dmask) {
   dmask &= ~kUncatchableDarwinMask;
   {
     RetiredHold h;
-    init_thread_host_fields(th, x18, tpidr, tid, saved_nice, base_user_us, base_sys_us, base_cpu_ticks);
+    init_thread_host_fields(th, x18, tpidr, tid, saved_nice, base_user_us, base_sys_us, base_cpu_ticks, true);
     th->guest_sigmask = dmask;
     g_tls_th = th;
     live_add(th);
@@ -1414,7 +1415,7 @@ ThreadHost* thread_prepare() {
   asm volatile("mov %0, x18" : "=r"(x18));
   uint64_t tpidr;
   asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
-  init_thread_host_fields(th, x18, tpidr, static_cast<int32_t>(gettid()), INT32_MIN, 0, 0, 0);
+  init_thread_host_fields(th, x18, tpidr, static_cast<int32_t>(gettid()), INT32_MIN, 0, 0, 0, false);
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
