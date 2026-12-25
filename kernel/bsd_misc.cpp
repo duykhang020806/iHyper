@@ -72,13 +72,32 @@ using proc::kSystemPersona;
 // logind, securityd). Shared across processes so A_GETSINFO_ADDR / A_GETSFLAGS / A_SETSFLAGS
 // and audit_session_join observe the same session table.
 struct AuditSession {
-  bool used;
-  int32_t asid;
-  int32_t auid;
+  // Fields read by lock-free audit_auid_of() use std::atomic so concurrent
+  // updates under AuditTable::lock never cause C++ data races.
+  std::atomic<bool> used;
+  std::atomic<int32_t> asid;
+  std::atomic<int32_t> auid;
   uint32_t mask_s, mask_f;
   uint8_t termid[24];
   uint64_t flags;
 };
+struct AuditSessionSnap {
+  int32_t asid = 0;
+  int32_t auid = -1;
+  uint32_t mask_s = 0, mask_f = 0;
+  uint8_t termid[24] = {};
+  uint64_t flags = 0;
+};
+AuditSessionSnap snapshot_session(const AuditSession& s) {
+  AuditSessionSnap snap{};
+  snap.asid = s.asid.load(std::memory_order_relaxed);
+  snap.auid = s.auid.load(std::memory_order_relaxed);
+  snap.mask_s = s.mask_s;
+  snap.mask_f = s.mask_f;
+  memcpy(snap.termid, s.termid, sizeof snap.termid);
+  snap.flags = s.flags;
+  return snap;
+}
 struct AuditTable {
   static constexpr int kCapacity = 128;
   shm::Lock changes;  // serialize creation, adoption and new port references
@@ -94,10 +113,17 @@ std::atomic<AuditTable*> g_audit;
 
 struct AuditWrite {
   AuditTable* t;
+  uint32_t done_seq;
   explicit AuditWrite(AuditTable* tbl) : t(tbl) {
-    t->seq.fetch_add(1, std::memory_order_acq_rel);
+    // If a prior owner died holding t->lock, seq may have been left odd.
+    // Always advance to the next odd value so sequence parity self-heals.
+    const uint32_t cur = t->seq.load(std::memory_order_relaxed);
+    const uint32_t odd = (cur & 1u) ? (cur + 2u) : (cur + 1u);
+    done_seq = odd + 1u;
+    t->seq.store(odd, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
   }
-  ~AuditWrite() { t->seq.fetch_add(1, std::memory_order_release); }
+  ~AuditWrite() { t->seq.store(done_seq, std::memory_order_release); }
 };
 
 AuditTable* audit_table() {
@@ -109,10 +135,10 @@ AuditTable* audit_table() {
       AuditWrite w(t);
       t->next_asid = 100001;
       auto& s = t->sessions[0];
-      s.used = true;
-      s.asid = 100000;
-      s.auid = -1;
+      s.asid.store(100000, std::memory_order_relaxed);
+      s.auid.store(-1, std::memory_order_relaxed);
       s.flags = 0x1;  // AU_SESSION_FLAG_IS_INITIAL
+      s.used.store(true, std::memory_order_relaxed);
     }
   }
   g_audit.store(t, std::memory_order_release);
@@ -121,18 +147,23 @@ AuditTable* audit_table() {
 
 AuditSession* audit_find_locked(AuditTable* t, int32_t asid) {
   for (auto& s : t->sessions)
-    if (s.used && s.asid == asid) return &s;
+    if (s.used.load(std::memory_order_relaxed) &&
+        s.asid.load(std::memory_order_relaxed) == asid)
+      return &s;
   return nullptr;
 }
 
 AuditSession* audit_alloc_locked(AuditTable* t, int32_t asid) {
   if (auto* s = audit_find_locked(t, asid)) return s;
   for (auto& s : t->sessions) {
-    if (!s.used) {
-      memset(&s, 0, sizeof s);
-      s.used = true;
-      s.asid = asid;
-      s.auid = -1;
+    if (!s.used.load(std::memory_order_relaxed)) {
+      s.mask_s = 0;
+      s.mask_f = 0;
+      memset(s.termid, 0, sizeof s.termid);
+      s.flags = 0;
+      s.asid.store(asid, std::memory_order_relaxed);
+      s.auid.store(-1, std::memory_order_relaxed);
+      s.used.store(true, std::memory_order_relaxed);
       return &s;
     }
   }
@@ -147,8 +178,10 @@ void audit_make_room(AuditTable* t, int32_t requested) {
   {
     shm::Hold h(t->lock);
     for (const auto& s : t->sessions) {
-      if (!s.used || s.asid == requested) return;
-      if (s.asid != 100000) ids[n++] = s.asid;
+      const bool used = s.used.load(std::memory_order_relaxed);
+      const int32_t id = s.asid.load(std::memory_order_relaxed);
+      if (!used || id == requested) return;
+      if (id != 100000) ids[n++] = id;
     }
   }
   for (int i = 0; i < n; ++i) {
@@ -156,13 +189,13 @@ void audit_make_room(AuditTable* t, int32_t requested) {
     shm::Hold h(t->lock);
     if (auto* s = audit_find_locked(t, ids[i])) {
       AuditWrite w(t);
-      s->used = false;
+      s->used.store(false, std::memory_order_relaxed);
     }
     return;
   }
 }
 
-bool copy_out_audit_addr(const AuditSession& s, uint64_t dst, size_t len) {
+bool copy_out_audit_addr(const AuditSessionSnap& s, uint64_t dst, size_t len) {
   if (!vm::range_in_guest(dst, len)) return false;
   uint8_t buf[48] = {};
   memcpy(buf + 0, &s.auid, 4);
@@ -396,15 +429,15 @@ int32_t audit_auid_of(int32_t asid) {
     if (s0 & 1u) continue;
     int32_t auid = -1;
     const auto& first = t->sessions[0];
-    if (__atomic_load_n(&first.used, __ATOMIC_RELAXED) &&
-        __atomic_load_n(&first.asid, __ATOMIC_RELAXED) == want) {
-      auid = __atomic_load_n(&first.auid, __ATOMIC_RELAXED);
+    if (first.used.load(std::memory_order_relaxed) &&
+        first.asid.load(std::memory_order_relaxed) == want) {
+      auid = first.auid.load(std::memory_order_relaxed);
     } else {
       for (int i = 1; i < AuditTable::kCapacity; ++i) {
         const auto& s = t->sessions[i];
-        if (__atomic_load_n(&s.used, __ATOMIC_RELAXED) &&
-            __atomic_load_n(&s.asid, __ATOMIC_RELAXED) == want) {
-          auid = __atomic_load_n(&s.auid, __ATOMIC_RELAXED);
+        if (s.used.load(std::memory_order_relaxed) &&
+            s.asid.load(std::memory_order_relaxed) == want) {
+          auid = s.auid.load(std::memory_order_relaxed);
           break;
         }
       }
@@ -414,7 +447,7 @@ int32_t audit_auid_of(int32_t asid) {
   }
   shm::Hold h(t->lock);
   auto* s = audit_find_locked(t, want);
-  return s ? s->auid : -1;
+  return s ? s->auid.load(std::memory_order_relaxed) : -1;
 }
 
 AuditIdentity audit_identity_of_pid(int32_t pid) {
@@ -554,13 +587,13 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (!a[1] || len < 48) { *out = Sys::fail(d::EINVAL_); return true; }
         int32_t req = 0;
         if (!copy_in(&req, a[1] + 36, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
-        AuditSession snap{};
+        AuditSessionSnap snap{};
         {
           auto* t = audit_table();
           shm::Hold h(t->lock);
           auto* s = audit_find_locked(t, req ? req : proc::asid());
           if (!s) { *out = Sys::fail(d::EINVAL_); return true; }
-          snap = *s;
+          snap = snapshot_session(*s);
         }
         *out = copy_out_audit_addr(snap, a[1], len) ? Sys::ok(0) : Sys::fail(d::EFAULT_);
         return true;
@@ -595,7 +628,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (!a[1] || len < 44) { *out = Sys::fail(d::EINVAL_); return true; }
         int32_t pid = 0;
         if (!copy_in(&pid, a[1], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
-        AuditSession snap{};
+        AuditSessionSnap snap{};
         {
           auto* t = audit_table();
           shm::Hold change(t->changes);
@@ -603,7 +636,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           shm::Hold h(t->lock);
           auto* s = audit_find_locked(t, id);
           if (!s) { *out = Sys::fail(d::EINVAL_); return true; }
-          snap = *s;
+          snap = snapshot_session(*s);
         }
         *out = copy_out_audit_addr(snap, a[1] + 4, len - 4) ? Sys::ok(0) : Sys::fail(d::EFAULT_);
         return true;
@@ -632,7 +665,9 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         }
         auto* s = audit_alloc_locked(t, asid);
         if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
-        memcpy(&s->auid, addr + 0, 4);
+        int32_t new_auid = -1;
+        memcpy(&new_auid, addr + 0, 4);
+        s->auid.store(new_auid, std::memory_order_relaxed);
         memcpy(&s->mask_s, addr + 4, 4);
         memcpy(&s->mask_f, addr + 8, 4);
         memcpy(s->termid, addr + 12, 24);
@@ -887,19 +922,19 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       AuditWrite w(t);
       auto* s = audit_alloc_locked(t, proc::asid());
       if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
-      s->auid = auid;
+      s->auid.store(auid, std::memory_order_relaxed);
       *out = Sys::ok(0);
       return true;
     }
     case B_getaudit_addr:
       if (a[1]) {
-        AuditSession snap{};
+        AuditSessionSnap snap{};
         {
           auto* t = audit_table();
           shm::Hold h(t->lock);
           auto* s = audit_find_locked(t, proc::asid());
           if (s) {
-            snap = *s;
+            snap = snapshot_session(*s);
           } else {
             snap.auid = -1;
             snap.asid = proc::asid();

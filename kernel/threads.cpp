@@ -150,7 +150,6 @@ struct Start {
   Worker* worker = nullptr;
   uint32_t sigmask = 0;               // creator's Darwin signal mask (0 for workqueue threads)
   uint32_t initial_policy_state = 0;  // packed qos_nice state (PTHREAD_START_{SETSCHED,QOSCLASS})
-  int32_t inherited_nice_delta = INT32_MIN;  // creator's cached nice_delta (inherited by clone)
   sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
   bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
   bool whole_state = false;   // thread_create_running: starts at state, not regs
@@ -181,11 +180,7 @@ void* host_thread_main(void* arg) {
   // Reset any creator-inherited niceness (-4/-5/-6/+6) before publishing the thread port so a
   // concurrent task_threads + thread_policy_set cannot be overwritten by startup init; a
   // workqueue worker sets niceness as it takes its work.
-  if (!s.worker) {
-    if (s.inherited_nice_delta != INT32_MIN)
-      __atomic_store_n(&th->nice_delta, s.inherited_nice_delta, __ATOMIC_RELAXED);
-    qos_nice_reset_state(s.initial_policy_state, th, th->host_tid);
-  }
+  if (!s.worker) qos_nice_reset_state(s.initial_policy_state, th, th->host_tid);
   __atomic_store_n(&th->thread_port_key, s.port_key, __ATOMIC_RELEASE);
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
@@ -781,10 +776,7 @@ int start(Start* s) {
     return err;
   }
   s->ready = &ready;
-  if (ThreadHost* cur = current_thread()) {
-    s->sigmask = cur->guest_sigmask;
-    s->inherited_nice_delta = __atomic_load_n(&cur->nice_delta, __ATOMIC_RELAXED);
-  }
+  if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
