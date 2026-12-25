@@ -5966,7 +5966,8 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 
 void release_process(int32_t pid) {
   if (!g_buttons || pid <= 0 ||
-      g_buttons->touches.producer_pid.load(std::memory_order_acquire) != pid)
+      (g_buttons->touches.producer_pid.load(std::memory_order_acquire) != pid &&
+       g_buttons->controls.producer_pid.load(std::memory_order_acquire) != pid))
     return;
   shm::Hold hold(g_buttons->lock);
   g_buttons->touches.release_process(pid, [] {
