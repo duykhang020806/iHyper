@@ -101,6 +101,7 @@ pid_t fork_guest() {
   trap::codesign_before_fork();
   trap::open_before_fork();
   kevent::before_fork();
+  threads::before_fork();
   sandbox::before_fork();
   probes_before_fork();
   // Last, as nothing is taken under these two. A copy to or from the guest under any lock
@@ -118,6 +119,7 @@ pid_t fork_guest() {
   vm::after_fork();
   probes_after_fork();
   sandbox::after_fork(child == 0);
+  threads::after_fork(child == 0);
   kevent::after_fork(child == 0);
   trap::open_after_fork(child == 0);
   trap::codesign_after_fork(child == 0);

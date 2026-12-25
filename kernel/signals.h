@@ -132,6 +132,12 @@ uint32_t live_threads(LiveThread* out, uint32_t max);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
+// Idle guest-thread pool lifecycle (threads.cpp): unlist from live table & block signals
+// while parked, reinitialize ThreadHost & unmask signals on reuse, or retire/discard on exit/fork.
+void thread_park_prepare(ThreadHost* th);
+void thread_reprepare(ThreadHost* th, uint32_t dmask);
+void thread_retire_parked(ThreadHost* th);
+void thread_discard_forked(ThreadHost* th);
 void threads_retired_reset();  // in a forked child
 ThreadHost* current_thread();  // valid inside the signal handler
 ThreadHost* self_thread();     // valid on any host thread after thread_prepare

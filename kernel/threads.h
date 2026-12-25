@@ -46,6 +46,9 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a);
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a);
 trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a);
 
+// Synchronizes idle guest-thread pool across host fork().
+void before_fork();
+void after_fork(bool child);
 // In a fork child the parent's workqueue and lock owners are gone.
 void reset_after_fork();
 // exec: other guest threads of the process end.

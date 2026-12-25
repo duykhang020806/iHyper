@@ -160,6 +160,22 @@ void sync_worker_port(ThreadHost* th, Worker* w);
 // A workqueue creator can return before the new thread enters the live table.
 std::atomic<int> g_starting_workers{0};
 
+// Bounded idle pool of exited plain guest pthreads. Reuses the host pthread, its
+// 256 KiB ThreadHost/sigaltstack block, and its PR_PAC_SET_ENABLED_KEYS/nice state
+// across short-lived pthread_create/join bursts without calling clone() or mmap().
+constexpr int kMaxIdleThreads = 16;
+enum PoolState : uint32_t { kPoolFree = 0, kPoolClaiming = 1, kPoolIdle = 2, kPoolRun = 3, kPoolExit = 4 };
+struct IdleSlot {
+  ThreadHost* th = nullptr;
+  std::atomic<uint32_t> state{kPoolFree};
+  std::atomic<uint32_t> ready{0};
+  Start work{};
+};
+Lock g_pool_lock;
+IdleSlot g_pool_slots[kMaxIdleThreads];
+bool g_pool_draining = false;
+std::atomic<int> g_pool_members{0};  // threads parked or transitioning outside g_live
+
 // XNU writes the thread's port into its TSD slot along with the TSD base. bsdthread_create has
 // found the slot writable, so this fails only where the program took the memory away since: the
 // thread then faults on it in its own code.
@@ -168,12 +184,15 @@ void store_thread_port(uint64_t tsd, uint32_t port) {
     logf("ikernel: thread port %#x: no memory at its TSD %#llx", port, (unsigned long long)tsd);
 }
 
-void* host_thread_main(void* arg) {
-  Start s = *static_cast<Start*>(arg);
-  delete static_cast<Start*>(arg);
-  ThreadHost* th = thread_prepare();
-  if (s.worker) --g_starting_workers;
-  guest_signals_set_mask(th, s.sigmask);
+[[noreturn]] void enter_spawned_thread(ThreadHost* th, Start& s, sem_t* ready_sem,
+                                       std::atomic<uint32_t>* ready_futex, bool reused) {
+  auto notify_ready = [&] {
+    if (ready_sem) sem_post(ready_sem);
+    if (ready_futex) {
+      ready_futex->fetch_add(1, std::memory_order_release);
+      futex(ready_futex, FUTEX_WAKE_PRIVATE, 1);
+    }
+  };
   th->pthread_made = !s.whole_state;
   // Reset any creator-inherited niceness (-4/-5/-6/+6) before publishing the thread port so a
   // concurrent task_threads + thread_policy_set cannot be overwritten by startup init; a
@@ -194,12 +213,16 @@ void* host_thread_main(void* arg) {
     }
     (void)first;
   }
+  if (reused) {
+    // Clear any guest FP rounding mode or sticky exception flags from the previous thread.
+    asm volatile("msr fpcr, xzr\nmsr fpsr, xzr" ::: "memory");
+  }
   if (s.whole_state) {
     // No pthread: no TSD to publish the port in. x18 is the guest's TSD base here, which XNU
     // leaves 0 for a thread thread_create_running makes.
     s.state.x[18] = 0;
     th->tsd = 0;
-    if (s.ready) sem_post(s.ready);
+    notify_ready();
     wait_task_hold();
     end_if_terminating();
     idroid_enter_guest_state(&s.state.x[0]);
@@ -215,7 +238,7 @@ void* host_thread_main(void* arg) {
     __atomic_store_n(&th->unstarted, 1, __ATOMIC_RELEASE);
     __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   }
-  if (s.ready) sem_post(s.ready);
+  notify_ready();
   for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;) {
     end_if_terminating();
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
@@ -224,6 +247,100 @@ void* host_thread_main(void* arg) {
   wait_task_hold();
   end_if_terminating();
   idroid_enter_guest_regs(&s.regs.x[0]);
+}
+
+void* host_thread_main(void* arg) {
+  Start s = *static_cast<Start*>(arg);
+  delete static_cast<Start*>(arg);
+  ThreadHost* th = thread_prepare();
+  if (s.worker) --g_starting_workers;
+  guest_signals_set_mask(th, s.sigmask);
+  enter_spawned_thread(th, s, s.ready, nullptr, false);
+}
+
+// Parks a cleanly exiting plain guest thread (fast-svc entry only, no active host signal frame)
+// in g_pool_slots for up to 2 s. Returns only if the pool is full or draining.
+void try_park_guest_thread(ThreadHost* th) {
+  int slot_idx = -1;
+  {
+    Hold h(g_pool_lock);
+    if (g_pool_draining) return;
+    for (int i = 0; i < kMaxIdleThreads; ++i) {
+      if (g_pool_slots[i].state.load(std::memory_order_relaxed) == kPoolFree) {
+        g_pool_slots[i].th = th;
+        g_pool_slots[i].state.store(kPoolClaiming, std::memory_order_relaxed);
+        g_pool_members.fetch_add(1, std::memory_order_acq_rel);
+        slot_idx = i;
+        break;
+      }
+    }
+  }
+  if (slot_idx < 0) return;
+
+  IdleSlot& slot = g_pool_slots[slot_idx];
+  thread_park_prepare(th);
+
+  auto retire_and_exit = [&]() __attribute__((noreturn)) {
+    thread_retire_parked(th);
+    g_pool_members.fetch_sub(1, std::memory_order_release);
+    pthread_exit(nullptr);
+  };
+
+  bool drained = false;
+  {
+    Hold h(g_pool_lock);
+    if (g_pool_draining) {
+      slot.th = nullptr;
+      slot.state.store(kPoolFree, std::memory_order_release);
+      drained = true;
+    } else {
+      slot.state.store(kPoolIdle, std::memory_order_release);
+    }
+  }
+  if (drained) retire_and_exit();
+
+  // Wait up to 2 s for a new spawn() before releasing this host thread.
+  constexpr int64_t kIdleTimeoutNs = 2000000000ll;
+  struct timespec deadline;
+  clock_gettime(CLOCK_MONOTONIC, &deadline);
+  deadline.tv_sec += 2;
+  while (slot.state.load(std::memory_order_acquire) == kPoolIdle) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t rem_ns = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
+    if (rem_ns <= 0) {
+      bool timed_out = false;
+      {
+        Hold h(g_pool_lock);
+        if (slot.state.load(std::memory_order_acquire) == kPoolIdle) {
+          slot.th = nullptr;
+          slot.state.store(kPoolFree, std::memory_order_release);
+          timed_out = true;
+        }
+      }
+      if (timed_out) retire_and_exit();
+      break;
+    }
+    if (rem_ns > kIdleTimeoutNs) rem_ns = kIdleTimeoutNs;
+    struct timespec rel{static_cast<time_t>(rem_ns / 1000000000ll),
+                        static_cast<long>(rem_ns % 1000000000ll)};
+    futex(&slot.state, FUTEX_WAIT_PRIVATE, kPoolIdle, &rel);
+  }
+
+  if (slot.state.load(std::memory_order_acquire) != kPoolRun) {
+    {
+      Hold h(g_pool_lock);
+      slot.th = nullptr;
+      slot.state.store(kPoolFree, std::memory_order_release);
+    }
+    retire_and_exit();
+  }
+
+  Start local = slot.work;
+  // Re-enter g_live before dropping g_pool_members so exec's kill_others() never misses us.
+  thread_reprepare(th, local.sigmask);
+  g_pool_members.fetch_sub(1, std::memory_order_release);
+  enter_spawned_thread(th, local, nullptr, &slot.ready, true);
 }
 
 // ---- workqueue ------------------------------------------------------------------
@@ -719,6 +836,25 @@ static void reset_workers() {
   g_manager_busy.store(false);  // The parent's event manager cannot collect for the child.
 }
 
+void before_fork() { g_pool_lock.lock(); }
+
+void after_fork(bool child) {
+  if (!child) {
+    g_pool_lock.unlock();
+    return;
+  }
+  new (&g_pool_lock) Lock();
+  ThreadHost* self = self_thread();
+  for (auto& slot : g_pool_slots) {
+    uint32_t st = slot.state.load(std::memory_order_relaxed);
+    if (st != kPoolFree && slot.th && slot.th != self) thread_discard_forked(slot.th);
+    slot.th = nullptr;
+    slot.state.store(kPoolFree, std::memory_order_relaxed);
+  }
+  g_pool_draining = false;
+  g_pool_members.store(0, std::memory_order_relaxed);
+}
+
 void reset_after_fork() {
   new (&g_wq_lock) Lock();
   g_exec_draining = false;
@@ -727,11 +863,26 @@ void reset_after_fork() {
 }
 
 void registered() {
+  {
+    Hold h(g_pool_lock);
+    g_pool_draining = false;
+  }
   Hold h(g_wq_lock);
   g_exec_draining = false;
 }
 
 void kill_others() {
+  {
+    // Wake and retire every pooled idle thread before replacing guest memory.
+    Hold h(g_pool_lock);
+    g_pool_draining = true;
+    for (auto& slot : g_pool_slots) {
+      if (slot.state.load(std::memory_order_relaxed) == kPoolIdle) {
+        slot.state.store(kPoolExit, std::memory_order_release);
+        futex(&slot.state, FUTEX_WAKE_PRIVATE, 1);
+      }
+    }
+  }
   {
     // Host kevent helpers survive exec. Synchronize with any creation in
     // progress and keep their worker requests out until registration.
@@ -739,7 +890,8 @@ void kill_others() {
     g_exec_draining = true;
   }
   for (int tries = 0; tries < 2000; ++tries) {
-    if (stop_exec_siblings() && !g_starting_workers.load() && stop_exec_siblings()) {
+    if (stop_exec_siblings() && !g_starting_workers.load() &&
+        !g_pool_members.load(std::memory_order_acquire) && stop_exec_siblings()) {
       Hold h(g_wq_lock);
       reset_workers();
       return;
@@ -775,6 +927,36 @@ void kevent_request(bool manager) {
 
 namespace {
 int start(Start* s) {
+  if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
+  // Fast path: reuse an idle host guest thread from g_pool_slots without clone()/mmap().
+  int slot_idx = -1;
+  uint32_t ready_before = 0;
+  {
+    Hold h(g_pool_lock);
+    if (!g_pool_draining) {
+      for (int i = 0; i < kMaxIdleThreads; ++i) {
+        if (g_pool_slots[i].state.load(std::memory_order_relaxed) == kPoolIdle) {
+          ready_before = g_pool_slots[i].ready.load(std::memory_order_relaxed);
+          g_pool_slots[i].work = *s;
+          g_pool_slots[i].state.store(kPoolRun, std::memory_order_release);
+          slot_idx = i;
+          break;
+        }
+      }
+    }
+  }
+  if (slot_idx >= 0) {
+    delete s;
+    IdleSlot& slot = g_pool_slots[slot_idx];
+    futex(&slot.state, FUTEX_WAKE_PRIVATE, 1);
+    while (slot.ready.load(std::memory_order_acquire) == ready_before)
+      futex(&slot.ready, FUTEX_WAIT_PRIVATE, static_cast<int>(ready_before));
+    Hold h(g_pool_lock);
+    slot.th = nullptr;
+    slot.state.store(kPoolFree, std::memory_order_release);
+    return 0;
+  }
+
   sem_t ready;
   if (sem_init(&ready, 0, 0)) {
     int err = errno;
@@ -782,7 +964,6 @@ int start(Start* s) {
     return err;
   }
   s->ready = &ready;
-  if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -892,6 +1073,9 @@ trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
     t_constrained_worker = false;
     if (g_npending_atomic.load(std::memory_order_seq_cst) > 0) wake_pending_after_block();
   }
+  // Recycle cleanly exiting plain pthreads entered via fast-svc (no active host signal frame).
+  if (!t_worker && c.th && c.uc == &c.th->fast_uc && !__atomic_load_n(&c.th->terminating, __ATOMIC_ACQUIRE))
+    try_park_guest_thread(c.th);
   thread_retire();
   pthread_exit(nullptr);
 }

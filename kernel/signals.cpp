@@ -114,18 +114,26 @@ void* host_start(void* p) {
 }
 }  // namespace
 
+static const sigset_t& blocked_guest_signals() {
+  static const sigset_t set = [] {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, kDumpSignal);
+    sigaddset(&s, kSuspendSignal);
+    sigaddset(&s, kTerminateSignal);
+    for (int dsig : kDeliverableDarwinSigs) {
+      int lsig = proc::darwin_signal_to_linux(dsig);
+      if (lsig > 0) sigaddset(&s, lsig);
+    }
+    return s;
+  }();
+  return set;
+}
+
 static int create_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg,
                          bool helper) {
-  sigset_t set, old;
-  sigemptyset(&set);
-  sigaddset(&set, kDumpSignal);
-  sigaddset(&set, kSuspendSignal);
-  sigaddset(&set, kTerminateSignal);
-  for (int dsig : kDeliverableDarwinSigs) {
-    int lsig = proc::darwin_signal_to_linux(dsig);
-    if (lsig > 0) sigaddset(&set, lsig);
-  }
-  pthread_sigmask(SIG_BLOCK, &set, &old);
+  sigset_t old;
+  pthread_sigmask(SIG_BLOCK, &blocked_guest_signals(), &old);
   auto placement = home_cores::before_clone();
   HostStart* start = helper && threads::g_nice_reset_new_thread ? new HostStart{main, arg} : nullptr;
   int r = start ? pthread_create(t, attr, host_start, start) : pthread_create(t, attr, main, arg);
@@ -418,14 +426,20 @@ void sync_host_sigmask(uint32_t dmask) {
   sigset_t add{}, del{};
   sigemptyset(&add);
   sigemptyset(&del);
+  bool has_add = false, has_del = false;
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig <= 0) continue;
-    if (dmask & (1u << (dsig - 1))) sigaddset(&add, lsig);
-    else sigaddset(&del, lsig);
+    if (dmask & (1u << (dsig - 1))) {
+      sigaddset(&add, lsig);
+      has_add = true;
+    } else {
+      sigaddset(&del, lsig);
+      has_del = true;
+    }
   }
-  pthread_sigmask(SIG_BLOCK, &add, nullptr);
-  pthread_sigmask(SIG_UNBLOCK, &del, nullptr);
+  if (has_add) pthread_sigmask(SIG_BLOCK, &add, nullptr);
+  if (has_del) pthread_sigmask(SIG_UNBLOCK, &del, nullptr);
 }
 
 uint32_t read_host_sigmask_darwin() {
@@ -1135,13 +1149,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
   return 0;
 }
 
-void thread_retire() {
-  ThreadHost* th = g_tls_th ? g_tls_th : current_thread();
-  if (!th) return;
-  g_tls_th = nullptr;
-  dump_signal_mask(SIG_BLOCK);
-  RetiredHold h;
-  live_remove(th);
+static void retire_block_locked(ThreadHost* th, int32_t tid) {
   if (g_nretired == kMaxRetired) {
     // Full: give back the ones whose threads are gone.
     for (int i = 0; i < g_nretired;) {
@@ -1153,7 +1161,40 @@ void thread_retire() {
       }
     }
   }
-  if (g_nretired < kMaxRetired) g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), static_cast<int32_t>(gettid())};
+  if (g_nretired < kMaxRetired) g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), tid};
+}
+
+void thread_retire() {
+  ThreadHost* th = g_tls_th ? g_tls_th : current_thread();
+  if (!th) return;
+  g_tls_th = nullptr;
+  dump_signal_mask(SIG_BLOCK);
+  RetiredHold h;
+  live_remove(th);
+  retire_block_locked(th, static_cast<int32_t>(gettid()));
+}
+
+void thread_park_prepare(ThreadHost* th) {
+  g_tls_th = nullptr;
+  pthread_sigmask(SIG_BLOCK, &blocked_guest_signals(), nullptr);
+  {
+    RetiredHold h;
+    live_remove(th);
+  }
+  th->in_call = nullptr;
+  __atomic_store_n(&th->call_state, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&th->thread_port, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&th->thread_port_key, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&th->terminating, 0, __ATOMIC_RELEASE);
+}
+
+void thread_retire_parked(ThreadHost* th) {
+  RetiredHold h;
+  retire_block_locked(th, static_cast<int32_t>(gettid()));
+}
+
+void thread_discard_forked(ThreadHost* th) {
+  if (th) munmap(th, ThreadHost::kStackSize);
 }
 
 void threads_retired_reset() {
@@ -1198,30 +1239,14 @@ uint32_t live_threads(LiveThread* out, uint32_t max) {
   return n;
 }
 
-ThreadHost* thread_prepare() {
-  // 256 KiB, aligned to its size so the handler finds the block from sp.
-  constexpr uint64_t kSize = ThreadHost::kStackSize;
-  uint64_t base = take_retired();
-  if (!base) {
-    auto* raw = static_cast<uint8_t*>(mmap(nullptr, 2 * kSize, PROT_READ | PROT_WRITE,
-                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    if (raw == MAP_FAILED) fatal("alt stack");
-    base = (reinterpret_cast<uint64_t>(raw) + kSize - 1) & ~(kSize - 1);
-    if (base > reinterpret_cast<uint64_t>(raw)) munmap(raw, base - reinterpret_cast<uint64_t>(raw));
-    uint64_t end = reinterpret_cast<uint64_t>(raw) + 2 * kSize;
-    if (end > base + kSize) munmap(reinterpret_cast<void*>(base + kSize), end - base - kSize);
-  }
-  auto* th = reinterpret_cast<ThreadHost*>(base);
+static void init_thread_host_fields(ThreadHost* th, uint64_t x18, uint64_t tpidr, int32_t tid,
+                                    int32_t nice_delta) {
   memset(th, 0, offsetof(ThreadHost, fast_q));
   th->fast_uc.uc_mcontext.fault_address = 0;
   th->magic = ThreadHost::kMagic;
-  uint64_t x18;
-  asm volatile("mov %0, x18" : "=r"(x18));
   th->host_x18 = x18;
-  uint64_t tpidr;
-  asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
   th->host_tpidr = tpidr;
-  th->host_tid = static_cast<int32_t>(gettid());
+  th->host_tid = tid;
   th->suspend_count = 0;
   th->terminating = 0;
   th->pthread_made = 0;
@@ -1240,13 +1265,59 @@ ThreadHost* thread_prepare() {
   th->thread_port_key = 0;
   th->location_wait = nullptr;
   th->qos_policy_state = 0;
-  th->nice_delta = INT32_MIN;
+  th->nice_delta = nice_delta;
   th->nice_lock = 0;
   static std::atomic<uint32_t> threads{0};
   const auto& topo = cpu_topo::info();
   th->cpu_register = cpu_topo::cpu_register(topo, cpu_topo::thread_cpu(topo, threads.fetch_add(1)));
   th->startup_lock = 0;
   th->unstarted = 0;
+}
+
+void thread_reprepare(ThreadHost* th, uint32_t dmask) {
+  const uint64_t x18 = th->host_x18;
+  const uint64_t tpidr = th->host_tpidr;
+  const int32_t tid = th->host_tid;
+  const int32_t saved_nice = th->nice_delta;
+  init_thread_host_fields(th, x18, tpidr, tid, saved_nice);
+  dmask &= ~kUncatchableDarwinMask;
+  th->guest_sigmask = dmask;
+  g_tls_th = th;
+  live_add(th);
+  // thread_park_prepare blocked kDump/kSuspend/kTerminate and every deliverable signal, so a
+  // single SIG_UNBLOCK restores both internal signals and the new thread's unmasked Darwin set.
+  sigset_t unblock{};
+  sigemptyset(&unblock);
+  sigaddset(&unblock, kDumpSignal);
+  sigaddset(&unblock, kSuspendSignal);
+  sigaddset(&unblock, kTerminateSignal);
+  for (int dsig : kDeliverableDarwinSigs) {
+    if (dmask & (1u << (dsig - 1))) continue;
+    int lsig = proc::darwin_signal_to_linux(dsig);
+    if (lsig > 0) sigaddset(&unblock, lsig);
+  }
+  pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
+}
+
+ThreadHost* thread_prepare() {
+  // 256 KiB, aligned to its size so the handler finds the block from sp.
+  constexpr uint64_t kSize = ThreadHost::kStackSize;
+  uint64_t base = take_retired();
+  if (!base) {
+    auto* raw = static_cast<uint8_t*>(mmap(nullptr, 2 * kSize, PROT_READ | PROT_WRITE,
+                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (raw == MAP_FAILED) fatal("alt stack");
+    base = (reinterpret_cast<uint64_t>(raw) + kSize - 1) & ~(kSize - 1);
+    if (base > reinterpret_cast<uint64_t>(raw)) munmap(raw, base - reinterpret_cast<uint64_t>(raw));
+    uint64_t end = reinterpret_cast<uint64_t>(raw) + 2 * kSize;
+    if (end > base + kSize) munmap(reinterpret_cast<void*>(base + kSize), end - base - kSize);
+  }
+  auto* th = reinterpret_cast<ThreadHost*>(base);
+  uint64_t x18;
+  asm volatile("mov %0, x18" : "=r"(x18));
+  uint64_t tpidr;
+  asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
+  init_thread_host_fields(th, x18, tpidr, static_cast<int32_t>(gettid()), INT32_MIN);
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
