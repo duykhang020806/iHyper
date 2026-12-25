@@ -123,7 +123,7 @@ static void* sample_fresh_cpu(void* arg) {
   return NULL;
 }
 
-static void* quick_exit(void* arg) { return arg; }
+static void* noop_thread(void* arg) { return arg; }
 
 int main(void) {
   // 1. Thread-local cwd, I/O policy, and assumed credentials do not leak across reuse.
@@ -184,7 +184,7 @@ int main(void) {
   // 5. Fork with parked idle threads in pool succeeds and child can spawn/join cleanly.
   for (int i = 0; i < 4; ++i) {
     pthread_t t;
-    assert(pthread_create(&t, NULL, quick_exit, NULL) == 0);
+    assert(pthread_create(&t, NULL, noop_thread, NULL) == 0);
     assert(pthread_join(t, NULL) == 0);
   }
   pid_t pid = fork();
@@ -192,7 +192,7 @@ int main(void) {
   if (pid == 0) {
     for (int i = 0; i < 8; ++i) {
       pthread_t t;
-      assert(pthread_create(&t, NULL, quick_exit, NULL) == 0);
+      assert(pthread_create(&t, NULL, noop_thread, NULL) == 0);
       assert(pthread_join(t, NULL) == 0);
     }
     _exit(0);
@@ -204,7 +204,7 @@ int main(void) {
   // 6. Concurrent thread_suspend racing with thread exit does not corrupt the next pooled thread.
   for (int i = 0; i < 32; ++i) {
     pthread_t t;
-    assert(pthread_create(&t, NULL, quick_exit, NULL) == 0);
+    assert(pthread_create(&t, NULL, noop_thread, NULL) == 0);
     mach_port_t mp = pthread_mach_thread_np(t);
     if (mp != MACH_PORT_NULL) {
       kern_return_t kr = thread_suspend(mp);
@@ -215,7 +215,7 @@ int main(void) {
   // Confirm a subsequent thread starts and joins normally (not stuck suspended).
   {
     pthread_t t;
-    assert(pthread_create(&t, NULL, quick_exit, NULL) == 0);
+    assert(pthread_create(&t, NULL, noop_thread, NULL) == 0);
     assert(pthread_join(t, NULL) == 0);
   }
   puts("ok suspend race across pooled exit");

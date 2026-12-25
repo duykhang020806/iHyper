@@ -99,8 +99,6 @@ struct ThreadHost {
   // Monotonic logical-thread generation (0 while retired/parked) so concurrent
   // thread_suspend_port/thread_terminate_port stop immediately when a host thread recycles.
   uint64_t thread_gen;
-  // Distinct logical Darwin thread identifier (B_thread_selfid / THREAD_IDENTIFIER_INFO).
-  uint64_t guest_tid;
   // Per-logical-thread CPU accounting baselines captured when reusing a pooled host pthread.
   uint64_t base_user_us;
   uint64_t base_sys_us;
