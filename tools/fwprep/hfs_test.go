@@ -777,3 +777,84 @@ func TestHFSFileLinkToFolder(t *testing.T) {
 		t.Errorf("unpacked %v, %v", entries, err)
 	}
 }
+
+type countingReaderAt struct {
+	r     *bytes.Reader
+	reads int
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.reads++
+	return c.r.ReadAt(p, off)
+}
+
+func TestHFSWriteFileUsesCallerBuffer(t *testing.T) {
+	const blockSize = 4096
+	const fileSize = 256 * 1024
+	payload := bytes.Repeat([]byte("idroid-hfs-buffer-test-0123456789"), fileSize/33+1)[:fileSize]
+	disk := make([]byte, blockSize+fileSize)
+	copy(disk[blockSize:], payload)
+
+	cr := &countingReaderAt{r: bytes.NewReader(disk)}
+	v := &hfsVolume{disk: cr, size: int64(len(disk)), blockSize: blockSize}
+	u := &hfsUnpack{
+		v:        v,
+		children: map[uint32][]*hfsEntry{},
+		inodes:   map[uint32]*hfsEntry{},
+		dirs:     map[uint32]*hfsEntry{},
+	}
+
+	var forkRaw [80]byte
+	binary.BigEndian.PutUint64(forkRaw[0:], fileSize)
+	binary.BigEndian.PutUint32(forkRaw[12:], fileSize/blockSize)
+	binary.BigEndian.PutUint32(forkRaw[16:], 1) // start block 1
+	binary.BigEndian.PutUint32(forkRaw[20:], fileSize/blockSize)
+
+	dst := filepath.Join(t.TempDir(), "payload.bin")
+	copyBuf := make([]byte, 1<<20)
+	if err := u.writeFileBuffered(&hfsEntry{id: 100, name: "payload.bin", mode: 0o644, data: forkRaw[:]}, dst, copyBuf, nil); err != nil {
+		t.Fatalf("writeFileBuffered: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("extracted payload mismatch (%d vs %d bytes)", len(got), len(payload))
+	}
+	// With os.File.ReadFrom bypassed, a 256 KiB file with a 1 MiB copyBuf should read in 1 ReadAt
+	// (plus at most 1 EOF probe = <=2), rather than 8+ 32 KiB reads.
+	if cr.reads > 2 {
+		t.Fatalf("expected <=2 ReadAt calls with 1 MiB copyBuf, got %d", cr.reads)
+	}
+}
+
+func TestDecmpfsZlibPoolReuseAndErrorRecovery(t *testing.T) {
+	c0 := bytes.Repeat([]byte("chunk-zero-"), decmpfsChunk/11+1)[:decmpfsChunk]
+	c1 := bytes.Repeat([]byte("chunk-one--"), decmpfsChunk/11+1)[:decmpfsChunk]
+	c2 := []byte("short-tail-chunk")
+	want := append(append(append([]byte(nil), c0...), c1...), c2...)
+
+	fork := zlibFork([][]byte{zlibBytes(c0), zlibBytes(c1), zlibBytes(c2)})
+	var out bytes.Buffer
+	if err := decmpfsWrite(&out, decmpfsAttr(4, len(want), nil), bytes.NewReader(fork), int64(len(fork))); err != nil {
+		t.Fatalf("decmpfsWrite valid: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), want) {
+		t.Fatalf("multi-chunk zlib output mismatch (%d vs %d bytes)", out.Len(), len(want))
+	}
+
+	// Corrupt zlib stream must fail cleanly and leave the pool usable for subsequent calls.
+	bad := append([]byte(nil), zlibBytes(c2)...)
+	bad[len(bad)-1] ^= 0xff
+	if _, err := decmpfsBlock(3, bad, len(c2)); err == nil {
+		t.Fatal("expected error for corrupted zlib checksum")
+	}
+	out.Reset()
+	if err := decmpfsWrite(&out, decmpfsAttr(4, len(want), nil), bytes.NewReader(fork), int64(len(fork))); err != nil {
+		t.Fatalf("decmpfsWrite after error: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), want) {
+		t.Fatal("output mismatch after error recovery")
+	}
+}

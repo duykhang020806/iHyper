@@ -881,8 +881,10 @@ func (v *hfsVolume) extract(dest string, q []byte) error {
 	}
 	for i := 0; i < max(workers, 2); i++ {
 		wg.Go(func() {
+			copyBuf := make([]byte, 1<<20)
+			bw := bufio.NewWriterSize(nil, 1<<20)
 			for j := range jobs {
-				if err := u.writeFile(j.e, j.path); err != nil {
+				if err := u.writeFileBuffered(j.e, j.path, copyBuf, bw); err != nil {
 					fail(err)
 				}
 			}
@@ -1018,6 +1020,10 @@ func (v *hfsVolume) extract(dest string, q []byte) error {
 }
 
 func (u *hfsUnpack) writeFile(e *hfsEntry, path string) error {
+	return u.writeFileBuffered(e, path, nil, nil)
+}
+
+func (u *hfsUnpack) writeFileBuffered(e *hfsEntry, path string, copyBuf []byte, bw *bufio.Writer) error {
 	out, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW, 0o644)
 	if err != nil {
 		return err
@@ -1027,10 +1033,18 @@ func (u *hfsUnpack) writeFile(e *hfsEntry, path string) error {
 		attr, err = findAttr(u.attrs[e.id], decmpfsName).attrValue()
 		if err == nil {
 			rs := u.v.fork(e.rsrc, e.id, 0xff)
-			w := bufio.NewWriterSize(out, 1<<20)
+			w := bw
+			if w == nil {
+				w = bufio.NewWriterSize(out, 1<<20)
+			} else {
+				w.Reset(out)
+			}
 			err = decmpfsWrite(w, attr, rs, rs.size)
 			if ferr := w.Flush(); err == nil {
 				err = ferr
+			}
+			if bw != nil {
+				bw.Reset(nil)
 			}
 		}
 	} else {
@@ -1038,8 +1052,12 @@ func (u *hfsUnpack) writeFile(e *hfsEntry, path string) error {
 		if fk.size < 0 {
 			err = errors.New("HFS+ fork with negative size")
 		} else {
-			buf := make([]byte, 1<<20)
-			_, err = io.CopyBuffer(out, io.NewSectionReader(fk, 0, fk.size), buf)
+			if len(copyBuf) == 0 {
+				copyBuf = make([]byte, 1<<20)
+			}
+			// Hide os.File.ReadFrom so io.CopyBuffer uses copyBuf instead of
+			// falling back to a fresh 32 KiB per-file buffer (matching macapps.go).
+			_, err = io.CopyBuffer(struct{ io.Writer }{out}, io.NewSectionReader(fk, 0, fk.size), copyBuf)
 		}
 	}
 	if cerr := out.Close(); err == nil {

@@ -33,9 +33,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/blacktop/lzfse-cgo"
 )
+
+type decmpfsZlibHolder struct {
+	br bytes.Reader
+	zr io.ReadCloser
+}
+
+var decmpfsZlibPool sync.Pool // *decmpfsZlibHolder
 
 const (
 	decmpfsMagic     = 0x636d7066 // "cmpf"
@@ -63,6 +71,10 @@ func decmpfsInResource(kind uint32) bool {
 
 // decmpfsBlock decodes one chunk (or the attribute's data) of a type's codec to size bytes.
 func decmpfsBlock(kind uint32, data []byte, size int) ([]byte, error) {
+	return decmpfsBlockInto(kind, data, size, nil)
+}
+
+func decmpfsBlockInto(kind uint32, data []byte, size int, scratch []byte) ([]byte, error) {
 	if size < 0 {
 		return nil, fmt.Errorf("decmpfs negative size %d", size)
 	}
@@ -78,6 +90,12 @@ func decmpfsBlock(kind uint32, data []byte, size int) ([]byte, error) {
 		}
 		return data[1:], nil
 	}
+	alloc := func(n int) []byte {
+		if len(scratch) >= n {
+			return scratch[:n]
+		}
+		return make([]byte, n)
+	}
 	switch kind {
 	case 1, 9, 10:
 		if len(data) == size {
@@ -88,28 +106,47 @@ func decmpfsBlock(kind uint32, data []byte, size int) ([]byte, error) {
 		if data[0]&0x0f == 0x0f {
 			return stored()
 		}
-		zr, err := zlib.NewReader(bytes.NewReader(data))
-		if err != nil {
-			return nil, fmt.Errorf("decmpfs zlib: %w", err)
+		var holder *decmpfsZlibHolder
+		if v := decmpfsZlibPool.Get(); v != nil {
+			holder = v.(*decmpfsZlibHolder)
+			holder.br.Reset(data)
+			if err := holder.zr.(zlib.Resetter).Reset(&holder.br, nil); err != nil {
+				_ = holder.zr.Close()
+				return nil, fmt.Errorf("decmpfs zlib: %w", err)
+			}
+		} else {
+			holder = &decmpfsZlibHolder{}
+			holder.br.Reset(data)
+			zr, err := zlib.NewReader(&holder.br)
+			if err != nil {
+				return nil, fmt.Errorf("decmpfs zlib: %w", err)
+			}
+			holder.zr = zr
 		}
-		defer zr.Close()
-		out := make([]byte, size)
-		if _, err := io.ReadFull(zr, out); err != nil {
+		out := alloc(size)
+		if _, err := io.ReadFull(holder.zr, out); err != nil {
+			_ = holder.zr.Close()
 			return nil, fmt.Errorf("decmpfs zlib: %w", err)
 		}
 		var extra [1]byte
-		if n, err := zr.Read(extra[:]); n != 0 || err != io.EOF {
+		if n, err := holder.zr.Read(extra[:]); n != 0 || err != io.EOF {
+			_ = holder.zr.Close()
 			if err != nil && err != io.EOF {
 				return nil, fmt.Errorf("decmpfs zlib: %w", err)
 			}
 			return nil, errors.New("decmpfs zlib: trailing decompressed data")
 		}
+		if err := holder.zr.Close(); err != nil {
+			return nil, fmt.Errorf("decmpfs zlib: %w", err)
+		}
+		holder.br.Reset(nil)
+		decmpfsZlibPool.Put(holder)
 		return out, nil
 	case 7, 8:
 		if data[0] == 0x06 {
 			return stored()
 		}
-		out := make([]byte, size+1) // room for one more: a longer stream is an error
+		out := alloc(size + 1) // room for one more: a longer stream is an error
 		if n := lzfse.DecodeLZVNBuffer(data, out); n != uint(size) {
 			return nil, fmt.Errorf("decmpfs LZVN: %d bytes for %d", n, size)
 		}
@@ -118,7 +155,7 @@ func decmpfsBlock(kind uint32, data []byte, size int) ([]byte, error) {
 		if data[0] != 'b' {
 			return stored()
 		}
-		out := make([]byte, size+1)
+		out := alloc(size + 1)
 		if n := lzfse.DecodeBufferInto(data, out); n != size {
 			return nil, fmt.Errorf("decmpfs LZFSE: %d bytes for %d", n, size)
 		}
@@ -127,7 +164,7 @@ func decmpfsBlock(kind uint32, data []byte, size int) ([]byte, error) {
 		if data[0] == 0xff {
 			return stored()
 		}
-		out := make([]byte, size)
+		out := alloc(size)
 		if status, n := lzfse.LzBitMapDecompressLen(data, out); status != 0 || n != size {
 			return nil, fmt.Errorf("decmpfs LZBITMAP: status %d, %d bytes for %d", status, n, size)
 		}
@@ -237,6 +274,7 @@ func decmpfsWrite(w io.Writer, attr []byte, rsrc io.ReaderAt, rsrcSize int64) er
 		return err
 	}
 	buf := make([]byte, 2*decmpfsChunk)
+	outBuf := make([]byte, decmpfsChunk+1)
 	for i, c := range chunks {
 		in := buf[:c[1]]
 		if rn, err := rsrc.ReadAt(in, c[0]); rn != len(in) || (err != nil && err != io.EOF) {
@@ -246,7 +284,7 @@ func decmpfsWrite(w io.Writer, attr []byte, rsrc io.ReaderAt, rsrcSize int64) er
 			return err
 		}
 		n := int(min(int64(decmpfsChunk), int64(size)-int64(i)*decmpfsChunk))
-		out, err := decmpfsBlock(kind, in, n)
+		out, err := decmpfsBlockInto(kind, in, n, outBuf)
 		if err != nil {
 			return fmt.Errorf("chunk %d: %w", i, err)
 		}
