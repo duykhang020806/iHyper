@@ -573,7 +573,7 @@ uint32_t try_alloc_port(Kind kind) {
       if (p.waiters.load(std::memory_order_acquire) > 0)
         p.seq.store(p.seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
       if (p.send_waiters.load(std::memory_order_acquire) > 0)
-        p.send_seq.store(p.send_seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+        p.send_seq.fetch_add(1, std::memory_order_release);
     }
     p.used = true;
     p.alive = true;
@@ -823,7 +823,9 @@ void wake(uint32_t id, bool all = true) {
 void wake_senders(uint32_t id) {
   Port& p = g->ports[id];
   if (p.send_waiters.load(std::memory_order_acquire) > 0) {
-    p.send_seq.store(p.send_seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    // Use fetch_add because signal delivery in signals.cpp can also bump send_seq
+    // through location_wait without holding ipc::g->lock.
+    p.send_seq.fetch_add(1, std::memory_order_release);
     if (g_wakes) g_wakes->push(&p.send_seq, true);
     else shm::futex_wake_all(&p.send_seq);
   }
@@ -2015,18 +2017,17 @@ void fill_kernel_trailer(uint8_t tr[68], uint32_t tsize, uint32_t seqno, uint64_
 }
 
 void fill_trailer(uint8_t tr[68], const Msg* m, uint32_t tsize, uint32_t seqno, uint64_t context) {
+  // Always populate the full 68-byte trailer: mach_port_peek() passes tsize=8
+  // (MACH_MSG_TRAILER_MINIMUM_SIZE) and still reads the extended security/audit/context fields.
+  memset(tr, 0, 68);
+  memcpy(tr + 4, &tsize, 4);
+  memcpy(tr + 8, &seqno, 4);
+  memcpy(tr + 52, &context, 8);
   if (m->from_kernel) {
-    fill_kernel_trailer(tr, tsize, seqno, context);
+    const int32_t security[2] = {0, 1};
+    memcpy(tr + 12, security, 8);
     return;
   }
-  const uint32_t zero = 0;
-  memcpy(tr, &zero, 4);
-  memcpy(tr + 4, &tsize, 4);
-  if (tsize <= 8) return;
-  memcpy(tr + 8, &seqno, 4);
-  if (tsize <= 12) return;
-  memset(tr + 12, 0, 68 - 12);
-  memcpy(tr + 52, &context, 8);
   int32_t euid = static_cast<int32_t>(m->sender_uid), egid = static_cast<int32_t>(m->sender_gid);
   int32_t ruid = static_cast<int32_t>(m->sender_ruid), rgid = static_cast<int32_t>(m->sender_rgid);
   int32_t asid = m->sender_asid ? m->sender_asid : 100000;
@@ -2175,7 +2176,12 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
                  uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr,
                  uint64_t key = 0, uint64_t aux = 0) {
   struct timespec deadline{};
-  bool deadline_set = false;
+  if (timeout_ms > 0) {
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
+    if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+  }
   // The port (or set) this receiver went to sleep on, once it has: when the name no longer
   // holds its receive right (moved away, destroyed, or the name freed and taken by another
   // port meanwhile), or the right has left since, even if it is back under the same name by
@@ -2289,22 +2295,13 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     }
     int64_t left = -1;
     if (timeout_ms > 0) {
-      if (!deadline_set) {
-        clock_gettime(CLOCK_MONOTONIC, &deadline);
-        deadline.tv_sec += timeout_ms / 1000;
-        deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
-        if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
-        deadline_set = true;
-        left = timeout_ms * 1000000ll;
-      } else {
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        left = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
-        if (left <= 0) {
-          waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
-          if (out_more) *out_more = false;
-          return MACH_RCV_TIMED_OUT;
-        }
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      left = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
+      if (left <= 0) {
+        waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
+        if (out_more) *out_more = false;
+        return MACH_RCV_TIMED_OUT;
       }
     }
     if (!shm::spin_for_change(shm::SpinSite::kMachRcv, slept_on, &waitp_ptr->seq, seq, &left))
@@ -4429,15 +4426,17 @@ static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, co
       uint64_t context = 0;
       {
         shm::Hold h(g->lock);
-        Entry* e = entry(a.local);
-        if (e && !e->dead_urefs && e->recv && !e->pset && e->port != kDead &&
-            port_alive(e->port, e->port_gen)) {
-          Port& dp = g->ports[e->port];
-          if (dp.kind == Kind::kNormal && !dp.head && dp.hook_task < 0 && !dp.sets &&
-              dp.waiters.load(std::memory_order_acquire) == 0) {
-            seqno = dp.seqno++;
-            context = dp.context;
-            direct = true;
+        if (!thread_ending()) {
+          Entry* e = entry(a.local);
+          if (e && !e->dead_urefs && e->recv && !e->pset && e->port != kDead &&
+              port_alive(e->port, e->port_gen)) {
+            Port& dp = g->ports[e->port];
+            if (dp.kind == Kind::kNormal && !dp.head && dp.hook_task < 0 && !dp.sets &&
+                dp.waiters.load(std::memory_order_acquire) == 0) {
+              seqno = dp.seqno++;
+              context = dp.context;
+              direct = true;
+            }
           }
         }
       }
