@@ -1798,6 +1798,27 @@ struct UndoRight {
   uint8_t right;
 };
 
+// Rights inserted into the receiver's space during prepare_copyout_msg(), rolled back if
+// writing the message to guest memory faults. Keep the common small set inline on the stack
+// so Mach receives do not allocate on the heap while holding ipc::g->lock.
+struct UndoList {
+  static constexpr int kInline = 8;
+  UndoRight items[kInline];
+  int n = 0;
+  std::vector<UndoRight> extra;
+
+  bool empty() const { return n == 0; }
+  void push_back(const UndoRight& r) {
+    if (n < kInline) items[n++] = r;
+    else extra.push_back(r);
+  }
+  template <typename Fn>
+  void for_each_reverse(Fn&& fn) const {
+    for (auto it = extra.rbegin(); it != extra.rend(); ++it) fn(*it);
+    for (int i = n - 1; i >= 0; --i) fn(items[i]);
+  }
+};
+
 struct CopyoutMeta {
   uint32_t size;
   uint32_t reply_name;
@@ -1806,7 +1827,7 @@ struct CopyoutMeta {
   uint32_t seqno;
   uint64_t context;
   uint64_t io_interest;  // the notifier this registration reply hands over (activate_io_interest)
-  std::vector<UndoRight> undo;
+  UndoList undo;
 };
 
 void note_inserted_right(CopyoutMeta& meta, uint32_t id, uint8_t right, uint32_t name) {
@@ -1817,7 +1838,7 @@ void note_inserted_right(CopyoutMeta& meta, uint32_t id, uint8_t right, uint32_t
 }
 
 // Runs outside g->lock, after copyout failed: release the rights the message never delivered.
-void undo_copyout_rights(const std::vector<UndoRight>& undo) {
+void undo_copyout_rights(const UndoList& undo) {
   if (undo.empty()) return;
   IpcHold h;
   auto undo_send = [&](const UndoRight& r) {
@@ -1845,13 +1866,13 @@ void undo_copyout_rights(const std::vector<UndoRight>& undo) {
   // Send rights first: a receive right destroyed below turns remaining send references into
   // dead names, which would hide a send reference inserted by this same failed message from
   // its rollback. References the receiver held before the message stay (as dead names).
-  for (auto it = undo.rbegin(); it != undo.rend(); ++it)
-    if (it->right != R_RECEIVE) undo_send(*it);
-  for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
-    if (it->right != R_RECEIVE) continue;
-    const UndoRight& r = *it;
+  undo.for_each_reverse([&](const UndoRight& r) {
+    if (r.right != R_RECEIVE) undo_send(r);
+  });
+  undo.for_each_reverse([&](const UndoRight& r) {
+    if (r.right != R_RECEIVE) return;
     Entry* e = entry(r.name);
-    if (!e || e->port != r.port || e->port_gen != r.gen || !e->recv) continue;
+    if (!e || e->port != r.port || e->port_gen != r.gen || !e->recv) return;
     e->recv = false;
     const uint32_t id = r.port;
     Port& p = g->ports[id];
@@ -1864,7 +1885,7 @@ void undo_copyout_rights(const std::vector<UndoRight>& undo) {
     if (after && after->used && after->port == r.port && after->port_gen == r.gen &&
         !after->send_urefs && !after->sonce && !after->recv && !after->dead_urefs && !after->pset)
       free_name_in(g_task, r.name);
-  }
+  });
 }
 
 // The registration reply of a notifier is in its client's buffer: the callbacks may go out,
@@ -2975,7 +2996,8 @@ uint32_t io_main_port() {
   return insert_live(g->io_main_port, R_SEND);
 }
 
-uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
+uint32_t kobject_port_with_key(mig::Kobj kind, uint64_t data, uint64_t* key_out) {
+  if (key_out) *key_out = 0;
   IpcHold h;
   uint32_t id = alloc_port(Kind::kKobj);
   g->ports[id].kobj = kind;
@@ -2984,7 +3006,10 @@ uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   const bool owned = kind == mig::Kobj::kThread || kind == mig::Kobj::kSemaphore;
   if (owned) owner_link(g_task, id);
   const uint32_t name = insert_live(id, R_SEND);
-  if (name != kDead) return name;
+  if (name != kDead) {
+    if (key_out) *key_out = port_key(id);
+    return name;
+  }
   // This task's names are used up and insert let go of the only send right, which also ran the
   // kind's release hook (a handle-backed kind such as an IOSurface is released there). Only a
   // thread's or a semaphore's port does not go with it (no handle_object), so end it here rather
@@ -2994,6 +3019,10 @@ uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   if (!owned) return name;
   kill_port(id);
   return 0;
+}
+
+uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
+  return kobject_port_with_key(kind, data, nullptr);
 }
 
 // A registry entry has one port, as on XNU (iokit_make_object_port), for whoever asks and
@@ -3610,6 +3639,22 @@ int port_deallocate(uint32_t name) {
   if (!name || name == kDead) return 0;
   IpcHold h;
   return port_deallocate_in(g_task, name);
+}
+
+void thread_terminate_ipc(uint32_t kthport, uint32_t sem) {
+  if (!kthport && !sem) return;
+  IpcHold h;
+  if (sem) {
+    if (Port* p = semaphore_port(sem)) signal_one(p);
+  }
+  if (kthport && kthport != kDead) {
+    if (Entry* e = entry(kthport); e && !e->dead_urefs && port_alive(e->port, e->port_gen)) {
+      Port& p = g->ports[e->port];
+      if (p.kind == Kind::kKobj && p.kobj == mig::Kobj::kThread && p.owner_task == g_task)
+        kill_port(e->port);
+    }
+    port_deallocate_in(g_task, kthport);
+  }
 }
 
 int port_deallocate_task(uint32_t task, uint32_t name) {

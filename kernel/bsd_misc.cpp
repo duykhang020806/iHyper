@@ -83,11 +83,22 @@ struct AuditTable {
   static constexpr int kCapacity = 128;
   shm::Lock changes;  // serialize creation, adoption and new port references
   shm::Lock lock;
+  // Seqlock bumped around mutations under `lock` so audit_auid_of() can read
+  // lock-free from inside ipc::g->lock without acquiring a nested shm::Lock.
+  std::atomic<uint32_t> seq;
   int32_t next_asid;
   AuditSession sessions[kCapacity];
 };
 static_assert(sizeof(AuditTable) <= 16 * 1024);  // preallocated by proc::init_first
 std::atomic<AuditTable*> g_audit;
+
+struct AuditWrite {
+  AuditTable* t;
+  explicit AuditWrite(AuditTable* tbl) : t(tbl) {
+    t->seq.fetch_add(1, std::memory_order_acq_rel);
+  }
+  ~AuditWrite() { t->seq.fetch_add(1, std::memory_order_release); }
+};
 
 AuditTable* audit_table() {
   if (auto* t = g_audit.load(std::memory_order_acquire)) return t;
@@ -95,6 +106,7 @@ AuditTable* audit_table() {
   {
     shm::Hold h(t->lock);
     if (t->next_asid == 0) {
+      AuditWrite w(t);
       t->next_asid = 100001;
       auto& s = t->sessions[0];
       s.used = true;
@@ -142,7 +154,10 @@ void audit_make_room(AuditTable* t, int32_t requested) {
   for (int i = 0; i < n; ++i) {
     if (proc::audit_session_in_use(ids[i])) continue;
     shm::Hold h(t->lock);
-    if (auto* s = audit_find_locked(t, ids[i])) s->used = false;
+    if (auto* s = audit_find_locked(t, ids[i])) {
+      AuditWrite w(t);
+      s->used = false;
+    }
     return;
   }
 }
@@ -375,8 +390,30 @@ Sys persona_call(const uint64_t* a) {
 
 int32_t audit_auid_of(int32_t asid) {
   auto* t = audit_table();
+  const int32_t want = asid ? asid : 100000;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const uint32_t s0 = t->seq.load(std::memory_order_acquire);
+    if (s0 & 1u) continue;
+    int32_t auid = -1;
+    const auto& first = t->sessions[0];
+    if (__atomic_load_n(&first.used, __ATOMIC_RELAXED) &&
+        __atomic_load_n(&first.asid, __ATOMIC_RELAXED) == want) {
+      auid = __atomic_load_n(&first.auid, __ATOMIC_RELAXED);
+    } else {
+      for (int i = 1; i < AuditTable::kCapacity; ++i) {
+        const auto& s = t->sessions[i];
+        if (__atomic_load_n(&s.used, __ATOMIC_RELAXED) &&
+            __atomic_load_n(&s.asid, __ATOMIC_RELAXED) == want) {
+          auid = __atomic_load_n(&s.auid, __ATOMIC_RELAXED);
+          break;
+        }
+      }
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (t->seq.load(std::memory_order_relaxed) == s0) return auid;
+  }
   shm::Hold h(t->lock);
-  auto* s = audit_find_locked(t, asid ? asid : 100000);
+  auto* s = audit_find_locked(t, want);
   return s ? s->auid : -1;
 }
 
@@ -548,6 +585,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         auto* t = audit_table();
         shm::Hold change(t->changes);
         shm::Hold h(t->lock);
+        AuditWrite w(t);
         auto* s = audit_alloc_locked(t, proc::asid());
         if (s) s->flags = fl;
         *out = Sys::ok(0);
@@ -585,6 +623,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       audit_make_room(t, asid);
       {
         shm::Hold h(t->lock);
+        AuditWrite w(t);
         if (assign) {
           do {
             asid = t->next_asid;
@@ -845,6 +884,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       auto* t = audit_table();
       shm::Hold change(t->changes);
       shm::Hold h(t->lock);
+      AuditWrite w(t);
       auto* s = audit_alloc_locked(t, proc::asid());
       if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
       s->auid = auid;

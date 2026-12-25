@@ -75,8 +75,10 @@ void update_thread_nice(ThreadHost* th, int32_t tid, Fn&& mutate) {
   __atomic_store_n(&th->nice_lock, 0, __ATOMIC_RELEASE);
 }
 
-void qos_nice_reset_state(uint32_t state) {
-  update_thread_nice(self_thread(), self_tid(), [state](uint32_t) { return state; });
+void qos_nice_reset_state(uint32_t state, ThreadHost* th = nullptr, int32_t tid = 0) {
+  if (!th) th = self_thread();
+  if (!tid) tid = (th && th->host_tid > 0) ? th->host_tid : self_tid();
+  update_thread_nice(th, tid, [state](uint32_t) { return state; });
 }
 
 void qos_nice_reset_worker(uint32_t qos) {
@@ -148,6 +150,7 @@ struct Start {
   Worker* worker = nullptr;
   uint32_t sigmask = 0;               // creator's Darwin signal mask (0 for workqueue threads)
   uint32_t initial_policy_state = 0;  // packed qos_nice state (PTHREAD_START_{SETSCHED,QOSCLASS})
+  int32_t inherited_nice_delta = INT32_MIN;  // creator's cached nice_delta (inherited by clone)
   sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
   bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
   bool whole_state = false;   // thread_create_running: starts at state, not regs
@@ -178,7 +181,11 @@ void* host_thread_main(void* arg) {
   // Reset any creator-inherited niceness (-4/-5/-6/+6) before publishing the thread port so a
   // concurrent task_threads + thread_policy_set cannot be overwritten by startup init; a
   // workqueue worker sets niceness as it takes its work.
-  if (!s.worker) qos_nice_reset_state(s.initial_policy_state);
+  if (!s.worker) {
+    if (s.inherited_nice_delta != INT32_MIN)
+      __atomic_store_n(&th->nice_delta, s.inherited_nice_delta, __ATOMIC_RELAXED);
+    qos_nice_reset_state(s.initial_policy_state, th, th->host_tid);
+  }
   __atomic_store_n(&th->thread_port_key, s.port_key, __ATOMIC_RELEASE);
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
@@ -406,8 +413,7 @@ Worker* new_worker() {
   auto* w = new Worker;
   w->stack_base = base;
   w->map_size = size;
-  w->port = ipc::kobject_port(mig::Kobj::kThread, 0);
-  w->port_key = ipc::kobject_key(w->port, mig::Kobj::kThread);
+  w->port = ipc::kobject_port_with_key(mig::Kobj::kThread, 0, &w->port_key);
   ++g_nworkers;
   return w;
 }
@@ -775,7 +781,10 @@ int start(Start* s) {
     return err;
   }
   s->ready = &ready;
-  if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
+  if (ThreadHost* cur = current_thread()) {
+    s->sigmask = cur->guest_sigmask;
+    s->inherited_nice_delta = __atomic_load_n(&cur->nice_delta, __ATOMIC_RELAXED);
+  }
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -797,8 +806,9 @@ int start(Start* s) {
 }
 }  // namespace
 
-int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t initial_policy_state) {
-  auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t initial_policy_state,
+          uint64_t port_key) {
+  auto* s = new Start{r, port, port_key ? port_key : ipc::kobject_key(port, mig::Kobj::kThread)};
   s->initial_policy_state = initial_policy_state;
   s->suspended = suspended;
   return start(s);
@@ -827,7 +837,8 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
       !trap::copy_in(&saved_port, port_slot, sizeof saved_port) ||
       !trap::copy_out(port_slot, &saved_port, sizeof saved_port))
     return trap::Sys::fail(darwin::EFAULT_);
-  uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
+  uint64_t port_key = 0;
+  uint32_t port = ipc::kobject_port_with_key(mig::Kobj::kThread, 0, &port_key);
   GuestRegs r{};
   r.pc = g_reg.thread_start;
   r.x[0] = a[3];  // pthread_t
@@ -840,9 +851,8 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x18 = tsd_base;
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)sig, flags);
-  if (int err = spawn(r, port, suspended, init_state)) {
-    ipc::kobject_destroy(port);
-    ipc::port_deallocate(port);
+  if (int err = spawn(r, port, suspended, init_state, port_key)) {
+    ipc::thread_terminate_ipc(port, 0);
     return trap::Sys::fail(darwin::err(err));
   }
   return trap::Sys::ok(a[3]);
@@ -851,13 +861,9 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
 // bsdthread_terminate(stackaddr, size, kthport, sem)
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   if (a[0] && a[1]) vm::deallocate(a[0], a[1]);
-  if (a[3]) ipc::semaphore_signal(static_cast<uint32_t>(a[3]), false);
-  // The thread is gone: so is its port, and the right libpthread kept for it (a[2]) is
-  // released, as XNU does here.
-  if (a[2]) {
-    ipc::kobject_destroy(static_cast<uint32_t>(a[2]));
-    ipc::port_deallocate(static_cast<uint32_t>(a[2]));
-  }
+  // Signal the join semaphore, end the thread port, and drop libpthread's right under one IPC lock.
+  if (a[2] || a[3])
+    ipc::thread_terminate_ipc(static_cast<uint32_t>(a[2]), static_cast<uint32_t>(a[3]));
   if (gettid() == getpid()) {
     // The main thread (dispatch_main): a host leader that exits turns the process into
     // a zombie in /proc while its threads run on. Park it instead.

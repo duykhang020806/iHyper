@@ -108,6 +108,11 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
+// Same as kobject_port, also writing the new port's stable key under the same IPC lock.
+uint32_t kobject_port_with_key(mig::Kobj kind, uint64_t data, uint64_t* key_out);
+// Ends a pthread's Mach resources in one IPC lock acquisition: signals `sem` (if non-zero),
+// destroys the thread port `kthport`, and drops its user send reference.
+void thread_terminate_ipc(uint32_t kthport, uint32_t sem);
 // A send right to IOKit's main port, the same port for every task.
 uint32_t io_main_port();
 // Includes rights queued in messages, not just names in a task's space.

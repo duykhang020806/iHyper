@@ -37,7 +37,7 @@ static_assert(sizeof(GuestState) == 68 * 4, "ARM_THREAD_STATE64_COUNT words");
 // Publishes a guest thread's port before returning, or returns a host pthread error.
 // `suspended`: the thread waits for thread_resume before it runs guest code (PTHREAD_START_SUSPENDED).
 int spawn(const GuestRegs& r, uint32_t thread_port, bool suspended = false,
-          uint32_t initial_policy_state = 0);
+          uint32_t initial_policy_state = 0, uint64_t port_key = 0);
 // thread_create_running: a thread of no pthread, starting at the state given (TSD base 0, as
 // XNU leaves TPIDRRO_EL0 of a thread it makes). Same contract as spawn.
 int spawn_state(const GuestState& st, uint32_t thread_port);

@@ -114,15 +114,19 @@ void* host_start(void* p) {
 
 static int create_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg,
                          bool helper) {
-  sigset_t set, old;
-  sigemptyset(&set);
-  sigaddset(&set, kDumpSignal);
-  sigaddset(&set, kSuspendSignal);
-  sigaddset(&set, kTerminateSignal);
-  for (int dsig : kDeliverableDarwinSigs) {
-    int lsig = proc::darwin_signal_to_linux(dsig);
-    if (lsig > 0) sigaddset(&set, lsig);
-  }
+  static const sigset_t set = [] {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, kDumpSignal);
+    sigaddset(&s, kSuspendSignal);
+    sigaddset(&s, kTerminateSignal);
+    for (int dsig : kDeliverableDarwinSigs) {
+      int lsig = proc::darwin_signal_to_linux(dsig);
+      if (lsig > 0) sigaddset(&s, lsig);
+    }
+    return s;
+  }();
+  sigset_t old;
   pthread_sigmask(SIG_BLOCK, &set, &old);
   auto placement = home_cores::before_clone();
   HostStart* start = helper && threads::g_nice_reset_new_thread ? new HostStart{main, arg} : nullptr;
@@ -416,14 +420,20 @@ void sync_host_sigmask(uint32_t dmask) {
   sigset_t add{}, del{};
   sigemptyset(&add);
   sigemptyset(&del);
+  bool has_add = false, has_del = false;
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig <= 0) continue;
-    if (dmask & (1u << (dsig - 1))) sigaddset(&add, lsig);
-    else sigaddset(&del, lsig);
+    if (dmask & (1u << (dsig - 1))) {
+      sigaddset(&add, lsig);
+      has_add = true;
+    } else {
+      sigaddset(&del, lsig);
+      has_del = true;
+    }
   }
-  pthread_sigmask(SIG_BLOCK, &add, nullptr);
-  pthread_sigmask(SIG_UNBLOCK, &del, nullptr);
+  if (has_add) pthread_sigmask(SIG_BLOCK, &add, nullptr);
+  if (has_del) pthread_sigmask(SIG_UNBLOCK, &del, nullptr);
 }
 
 uint32_t read_host_sigmask_darwin() {

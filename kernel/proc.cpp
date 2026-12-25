@@ -3099,11 +3099,11 @@ trap::Sys fork() {
   iosurface::finish_fork_cleanup();
   if (ThreadHost* th = current_thread()) {
     th->host_tid = static_cast<int32_t>(gettid());
-    th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
+    uint64_t key = 0;
+    th->thread_port = ipc::kobject_port_with_key(mig::Kobj::kThread, 0, &key);
     th->reply_port = 0;
     guest_signals_on_fork(th);
-    __atomic_store_n(&th->thread_port_key, ipc::kobject_key(th->thread_port, mig::Kobj::kThread),
-                     __ATOMIC_RELEASE);
+    __atomic_store_n(&th->thread_port_key, key, __ATOMIC_RELEASE);
   }
   trap::necp_reset(trap::NecpReset::Fork);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
