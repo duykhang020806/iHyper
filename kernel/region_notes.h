@@ -22,6 +22,7 @@ class RegionNotes {
  public:
   void add(uint64_t lo, uint64_t hi) {
     if (hi <= lo) return;
+    AddingScope adding(adding_);
     Guard g(lock_);
     uint64_t mask = drop_locked(lo, hi);
     notes_[next_] = {lo, hi};
@@ -31,7 +32,10 @@ class RegionNotes {
   }
   // The memory of [lo, hi) goes, or becomes something else.
   void forget(uint64_t lo, uint64_t hi) {
-    if (hi <= lo || active_.load(std::memory_order_acquire) == 0) return;
+    if (hi <= lo) return;
+    if (active_.load(std::memory_order_acquire) == 0 &&
+        adding_.load(std::memory_order_acquire) == 0)
+      return;
     Guard g(lock_);
     uint64_t mask = drop_locked(lo, hi);
     active_.store(mask, std::memory_order_release);
@@ -61,6 +65,7 @@ class RegionNotes {
   // A new program, or a forked child: the lock may be another thread's, which is not here.
   void reset(bool keep) {
     lock_.clear(std::memory_order_relaxed);
+    adding_.store(0, std::memory_order_relaxed);
     if (keep) return;
     for (uint64_t m = active_.load(std::memory_order_relaxed); m; m &= m - 1)
       notes_[__builtin_ctzll(m)] = {};
@@ -71,6 +76,13 @@ class RegionNotes {
  private:
   struct Note {
     uint64_t lo, hi;
+  };
+  struct AddingScope {
+    explicit AddingScope(std::atomic<uint32_t>& c) : c_(c) {
+      c_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~AddingScope() { c_.fetch_sub(1, std::memory_order_release); }
+    std::atomic<uint32_t>& c_;
   };
   struct Guard {
     explicit Guard(std::atomic_flag& l) : l_(l) { while (l_.test_and_set(std::memory_order_acquire)) {} }
@@ -93,6 +105,7 @@ class RegionNotes {
   Note notes_[kNotes] = {};
   int next_ = 0;
   std::atomic<uint64_t> active_{0};
+  std::atomic<uint32_t> adding_{0};
   std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
 };
 

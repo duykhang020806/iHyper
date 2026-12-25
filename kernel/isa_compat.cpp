@@ -154,8 +154,14 @@ Lock g_ranges_lock;
 // Monotonically-widened bounding box for lock-free fast-exit in forget().
 // Reset only in forget_all() during single-threaded exec.
 std::atomic<int> g_ranges_count{0};
+std::atomic<uint32_t> g_ranges_updating{0};
 std::atomic<uint64_t> g_ranges_lo{UINT64_MAX};
 std::atomic<uint64_t> g_ranges_hi{0};
+
+struct RangesUpdateScope {
+  RangesUpdateScope() { g_ranges_updating.fetch_add(1, std::memory_order_acq_rel); }
+  ~RangesUpdateScope() { g_ranges_updating.fetch_sub(1, std::memory_order_release); }
+};
 
 void note_ranges_bounds_locked(uint64_t lo, uint64_t hi) {
   if (hi <= lo) return;
@@ -447,6 +453,7 @@ static uint64_t host_frequency() {
 }
 
 void note_image(uint64_t header, uint64_t len) {
+  RangesUpdateScope scope;
   Hold hold(g_ranges_lock);
   g_ranges.forget(header, header + len);
   plain_forms::each_code_section(header, len, [](uint64_t lo, uint64_t hi) {
@@ -457,6 +464,7 @@ void note_image(uint64_t header, uint64_t len) {
 }
 
 void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
+  RangesUpdateScope scope;
   Hold hold(g_ranges_lock);
   g_ranges.copy(src, dst, len);
   note_ranges_bounds_locked(dst, dst + len);
@@ -465,17 +473,22 @@ void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
 
 void forget(uint64_t addr, uint64_t len) {
   if (len == 0) return;
-  if (g_ranges_count.load(std::memory_order_acquire) == 0) return;
-  const uint64_t end = addr + len;
-  if (end <= g_ranges_lo.load(std::memory_order_acquire) ||
-      addr >= g_ranges_hi.load(std::memory_order_acquire))
-    return;
+  const uint64_t end = len > UINT64_MAX - addr ? UINT64_MAX : addr + len;
+  if (g_ranges_updating.load(std::memory_order_acquire) == 0) {
+    if (g_ranges_count.load(std::memory_order_acquire) == 0) return;
+    if (end <= g_ranges_lo.load(std::memory_order_acquire) ||
+        addr >= g_ranges_hi.load(std::memory_order_acquire))
+      return;
+  }
   Hold hold(g_ranges_lock);
   g_ranges.forget(addr, end);
   g_ranges_count.store(g_ranges.count, std::memory_order_release);
 }
 
-void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
+void reset_after_fork() {
+  new (&g_ranges_lock) Lock();  // (the lock may be another thread's, not here)
+  g_ranges_updating.store(0, std::memory_order_relaxed);
+}
 
 void forget_all() {
   reset_after_fork();

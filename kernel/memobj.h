@@ -123,7 +123,7 @@ void coalesce_subpage_tails(std::vector<Region>& regs);
 inline constexpr uint64_t kRemoteLo = 0x410000000ull;  // inside unused [kDefaultRangeEnd, kHeapRangeLo) gap
 inline constexpr uint64_t kRemoteHi = 0x4f0000000ull;
 inline bool overlaps_remote(uint64_t addr, uint64_t len) {
-  return len > 0 && addr < kRemoteHi && addr + len > kRemoteLo;
+  return len > 0 && addr < kRemoteHi && (len > UINT64_MAX - addr || addr + len > kRemoteLo);
 }
 
 void on_unmap(uint64_t addr, uint64_t len);
