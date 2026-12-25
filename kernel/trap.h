@@ -8,6 +8,7 @@
 //   0               indirect BSD syscall, number in x0, arguments from x1
 //   positive        BSD syscall; on error PSTATE.C is set and x0 = errno
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <ucontext.h>
@@ -62,6 +63,8 @@ void necp_duplicated(int from, int to, bool clofork = false, bool fileport = fal
 int necp_clofork(int fd, int flags = -1);
 void net_fd_closed(int fd);
 bool net_is_internal_fd(int fd);
+inline std::atomic<bool> g_has_linger{false};
+inline void note_linger_socket() { g_has_linger.store(true, std::memory_order_release); }
 bool icmp_poll_err_is_readable(int fd);
 ssize_t icmp_format_errqueue_packet(int fd, uint8_t ee_type, uint8_t ee_code, uint32_t offender_ip,
                                     uint32_t orig_dst_ip, const uint8_t* err_payload,

@@ -235,6 +235,7 @@ Sys fileport_makefd(uint32_t name) {
     ILOG(kMissing, "fileport_makefd: %s", strerror(error));
     return Sys::fail(d::err(error));
   }
+  trap::note_linger_socket();
   return Sys::ok(static_cast<uint64_t>(fd));
 }
 

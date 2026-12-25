@@ -44,6 +44,7 @@ class GpuHostPidfdTest(unittest.TestCase):
         front = bsd[start:bsd.index("  switch (n) {", start)]
         front = front.replace("Sys bsd(Ctx& c,", "Sys bsd_front(Ctx& c,", 1) + "  return Sys::ok();\n}\n"
         source = r'''
+#include <atomic>
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
@@ -103,6 +104,7 @@ int spawn_open(const char*, int, unsigned) { std::abort(); }
 Lock g_open_lock, g_pipe_exec_lock, fd_slots[256];
 std::vector<int> g_pending_opens, g_pending_pipe_dups;
 int g_collector_fd = -1;
+std::atomic<bool> g_has_linger{false};
 ''' + function(bsd, "struct FdWatch {") + ";\nFdWatch* fd_watches[std::size(fd_slots)];\n" + function(bsd, "FdWatch*& fd_watch_list(") + "\n" + function(bsd, "void fd_replaced(") + "\n" + function(bsd, "Lock& fd_slot(int fd) {") + "\ntemplate<class F>\n" + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + front + "\n" + function(info, "bool is_hidden_fd(") + r'''
 }
 namespace proc {

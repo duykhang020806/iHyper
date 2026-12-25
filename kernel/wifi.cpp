@@ -227,7 +227,13 @@ struct ScopedSocket {
 };
 std::vector<ScopedSocket> g_scoped;
 bool g_scoped_watching = false;
+std::atomic<uint32_t> g_fd_watch_count{0};
 std::atomic<uint32_t> g_kev_id_counter{1};
+
+void sync_fd_watch_count_locked() {
+  g_fd_watch_count.store(static_cast<uint32_t>(g_scoped.size() + g_kev_sockets.size()),
+                         std::memory_order_release);
+}
 
 uint32_t freq_to_channel(uint32_t freq) {
   if (freq == 2484) return 14;
@@ -1245,6 +1251,7 @@ static void* watch_carplay(void*) {
         }
         return true;
       });
+      sync_fd_watch_count_locked();
       if (g_scoped.empty()) {
         g_scoped_watching = false;
         return nullptr;
@@ -1272,6 +1279,7 @@ bool watch_carplay_socket(int fd, const CarPlayLink& link, int pinned) {
   }
   std::erase_if(g_scoped, [fd](const ScopedSocket& s) { return s.fd == fd; });
   g_scoped.push_back({fd, st.st_dev, st.st_ino, link});
+  sync_fd_watch_count_locked();
   return true;
 }
 
@@ -1515,6 +1523,7 @@ int open_kev_socket() {
   }
   std::lock_guard<std::mutex> hold(g_kev_lock);
   g_kev_sockets.push_back(KevSocket{pair[0], write_fd, 0, 0, 0, false});
+  sync_fd_watch_count_locked();
   ensure_kev_watcher_locked();
   return pair[0];
 }
@@ -1582,6 +1591,7 @@ bool set_kev_filter(int fd, uint64_t arg, Sys* out) {
 }
 
 void on_fd_closed(int fd) {
+  if (g_fd_watch_count.load(std::memory_order_acquire) == 0) return;
   std::lock_guard<std::mutex> hold(g_kev_lock);
   for (auto& s : g_scoped)
     if (s.fd == fd) s.fd = trap::carplay_socket_alias(fd, s.dev, s.ino);
@@ -1591,10 +1601,11 @@ void on_fd_closed(int fd) {
     close(s.write_fd);
     return true;
   });
+  sync_fd_watch_count_locked();
 }
 
 bool is_internal_fd(int fd) {
-  if (fd < 0) return false;
+  if (fd < 0 || g_fd_watch_count.load(std::memory_order_acquire) == 0) return false;
   std::lock_guard<std::mutex> hold(g_kev_lock);
   for (const auto& s : g_kev_sockets)
     if (s.write_fd == fd) return true;
@@ -1639,6 +1650,7 @@ void after_fork(bool child) {
     g_kev_watching = false;
     g_scoped.clear();
     g_scoped_watching = false;
+    sync_fd_watch_count_locked();
   }
   g_kev_lock.unlock();
 }
