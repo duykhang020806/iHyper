@@ -61,13 +61,27 @@ struct Entry {
   Getter get;
 };
 
-int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
-int hwcap(unsigned long bit) { return (getauxval(AT_HWCAP) & bit) != 0 ? 1 : 0; }
-int hwcap2(unsigned long bit) { return (getauxval(AT_HWCAP2) & bit) != 0 ? 1 : 0; }
+int ncpu() {
+  static const int n = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+  return n;
+}
+unsigned long host_hwcap() {
+  static const unsigned long v = getauxval(AT_HWCAP);
+  return v;
+}
+unsigned long host_hwcap2() {
+  static const unsigned long v = getauxval(AT_HWCAP2);
+  return v;
+}
+int hwcap(unsigned long bit) { return (host_hwcap() & bit) != 0 ? 1 : 0; }
+int hwcap2(unsigned long bit) { return (host_hwcap2() & bit) != 0 ? 1 : 0; }
 int64_t memsize() {
-  struct sysinfo si;
-  sysinfo(&si);
-  return static_cast<int64_t>(si.totalram) * si.mem_unit;
+  static const int64_t total = [] {
+    struct sysinfo si{};
+    sysinfo(&si);
+    return static_cast<int64_t>(si.totalram) * si.mem_unit;
+  }();
+  return total;
 }
 
 Value str(const char* s) { return {T::kStr, s}; }
@@ -132,12 +146,6 @@ const Entry kHwOptionalEntries[] = {
 };
 constexpr int kHwOptionalCount = sizeof kHwOptionalEntries / sizeof kHwOptionalEntries[0];
 constexpr int kHwOptionalBase = 0x1800;
-
-const Entry* by_hw_optional_name(const char* n, size_t len) {
-  for (const auto& e : kHwOptionalEntries)
-    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0) return &e;
-  return nullptr;
-}
 
 const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
@@ -212,8 +220,14 @@ const Entry kEntries[] = {
     {"hw.model", {6, 2}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().board); }},
     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
     {"hw.byteorder", {6, 4}, [] { return i32(1234); }},
-    {"hw.physmem", {6, 5}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
-    {"hw.usermem", {6, 6}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
+    {"hw.physmem", {6, 5}, [] {
+      const int64_t m = memsize();
+      return i32(m > 0x7fffffff ? 0x7fffffff : m);
+    }},
+    {"hw.usermem", {6, 6}, [] {
+      const int64_t m = memsize();
+      return i32(m > 0x7fffffff ? 0x7fffffff : m);
+    }},
     {"hw.pagesize", {6, 7}, [] { return i64(16384); }},
     {"hw.memsize", {6, 24}, [] { return i64(memsize()); }},
     {"hw.availcpu", {6, 25}, [] { return i32(ncpu()); }},
@@ -292,11 +306,44 @@ bool entry_visible(const Entry& e) {
   return cpu_topo::info().heterogeneous || strncmp(e.name, "hw.perflevel1.", 14) != 0;
 }
 
+uint32_t fnv1a_name(const char* s, size_t len) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= static_cast<unsigned char>(s[i]);
+    h *= 16777619u;
+  }
+  return h;
+}
+
 const Entry* by_name(const char* n, size_t len) {
-  if (const Entry* e = by_hw_optional_name(n, len)) return e;
-  for (const auto& e : kEntries)
-    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0)
-      return entry_visible(e) ? &e : nullptr;
+  static const struct NameTable {
+    static constexpr uint32_t kSize = 512;
+    static constexpr uint32_t kMask = kSize - 1;
+    static_assert(kHwOptionalCount + kCount < kSize / 2, "NameTable load factor");
+    struct Slot {
+      const Entry* e = nullptr;
+      uint16_t len = 0;
+      bool check_visible = false;
+    };
+    Slot slots[kSize]{};
+    void insert(const Entry& e, bool check_visible) {
+      const size_t elen = strlen(e.name);
+      uint32_t idx = fnv1a_name(e.name, elen) & kMask;
+      while (slots[idx].e) idx = (idx + 1) & kMask;
+      slots[idx] = {&e, static_cast<uint16_t>(elen), check_visible};
+    }
+    NameTable() {
+      for (const auto& e : kHwOptionalEntries) insert(e, false);
+      for (const auto& e : kEntries) insert(e, true);
+    }
+  } kNameTable;
+
+  uint32_t idx = fnv1a_name(n, len) & NameTable::kMask;
+  while (const Entry* e = kNameTable.slots[idx].e) {
+    if (kNameTable.slots[idx].len == len && memcmp(e->name, n, len) == 0)
+      return (!kNameTable.slots[idx].check_visible || entry_visible(*e)) ? e : nullptr;
+    idx = (idx + 1) & NameTable::kMask;
+  }
   return nullptr;
 }
 
@@ -368,7 +415,7 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
 
 // Values the guest sets for names this table does not know (hw.mempath, ...): kept so
 // that a later read returns them.
-struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
+struct Dyn { char name[96]; uint16_t name_len; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
@@ -534,7 +581,7 @@ int g_ndyn;
 
 Dyn* dyn_find(const char* n, size_t len) {
   for (int i = 0; i < g_ndyn; ++i)
-    if (strlen(g_dyn[i].name) == len && memcmp(g_dyn[i].name, n, len) == 0) return &g_dyn[i];
+    if (g_dyn[i].name_len == len && memcmp(g_dyn[i].name, n, len) == 0) return &g_dyn[i];
   return nullptr;
 }
 
@@ -682,14 +729,31 @@ Sys kern_proc_list(int op, uint32_t arg, uint64_t oldp, uint64_t oldlenp) {
     case 6: type = 5; break;  // KERN_PROC_RUID
     default: break;           // KERN_PROC_SESSION, KERN_PROC_TTY, ...: none
   }
-  std::vector<proc::Info> procs(type ? proc::kMaxProcs : 0);
-  int count = type ? proc::procs_matching(type, arg, procs.data(), proc::kMaxProcs) : 0;
-  if (identity::ios() && proc::cred().euid != 0) {
-    const int32_t self = proc::self_pid();
-    int kept = 0;
-    for (int i = 0; i < count; i++)
-      if (procs[i].pid == self) procs[kept++] = procs[i];
-    count = kept;
+  proc::Info single{};
+  std::vector<proc::Info> procs;
+  const proc::Info* list = nullptr;
+  int count = 0;
+  if (type) {
+    if (identity::ios() && proc::cred().euid != 0) {
+      if (proc::info_of_pid(proc::self_pid(), &single)) {
+        bool ok = false;
+        switch (type) {
+          case 1: ok = true; break;
+          case 2: ok = static_cast<uint32_t>(single.pgid) == arg; break;
+          case 4: ok = single.cred.euid == arg; break;
+          case 5: ok = single.cred.ruid == arg; break;
+          default: break;
+        }
+        if (ok) {
+          list = &single;
+          count = 1;
+        }
+      }
+    } else {
+      procs.resize(proc::kMaxProcs);
+      count = proc::procs_matching(type, arg, procs.data(), proc::kMaxProcs);
+      list = procs.data();
+    }
   }
   if (!oldp) {
     const uint64_t needed = static_cast<uint64_t>(count + 5) * kKinfoProcSize;
@@ -703,7 +767,7 @@ Sys kern_proc_list(int op, uint32_t arg, uint64_t oldp, uint64_t oldlenp) {
   for (int i = 0; i < count; i++) {
     if (cap - done < kKinfoProcSize) { short_of_room = true; break; }
     uint8_t b[kKinfoProcSize] = {};
-    fill_kinfo_proc(procs[i], b);
+    fill_kinfo_proc(list[i], b);
     if (!copy_out(oldp + done, b, kKinfoProcSize)) return Sys::fail(d::EFAULT_);
     done += kKinfoProcSize;
   }
@@ -733,7 +797,7 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
   // argc, the path and its padding, then the kept arguments (proc::exec_of: up to 1 KiB) or
   // the path again, and the last NUL.
   static_assert(path::kMax >= 1024);
-  char data[4 + path::kMax + 8 + path::kMax + 1] = {};
+  char data[4 + path::kMax + 8 + path::kMax + 1];
   // The path and the arguments of one exec, read together: XNU's come from the one image.
   char kept_args[1024];
   uint32_t kept = 0;
@@ -741,15 +805,19 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
   if (!proc::exec_of(pid, data + 4, path::kMax, &kept, kept_args, sizeof kept_args, &args))
     return Sys::fail(d::EINVAL_);
   // XNU pads the path with NULs to a multiple of 8 bytes (none where its NUL ends one).
-  const size_t at = 4 + ((strlen(data + 4) + 1 + 7) & ~size_t{7});
+  const size_t path_len = strlen(data + 4);
+  const size_t padded = (path_len + 1 + 7) & ~size_t{7};
+  memset(data + 4 + path_len, 0, padded - path_len);
+  const size_t at = 4 + padded;
   memcpy(data + at, kept_args, args);
   int32_t argc = static_cast<int32_t>(kept);
   if (!args) {
     // None kept (a process that has not been through exec here): the path as argv[0].
-    args = strlen(data + 4) + 1;
+    args = path_len + 1;
     memcpy(data + at, data + 4, args);
     argc = 1;
   }
+  data[at + args] = 0;
   memcpy(data, &argc, sizeof argc);
   uint64_t size = at + args + 1;
   if (!oldp) return copy_out(oldlenp, &size, sizeof size) ? Sys::ok() : Sys::fail(d::EFAULT_);
@@ -765,7 +833,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
   constexpr unsigned kCtlMaxName = 12;
   unsigned n = static_cast<unsigned>(a[1]);
   if (n > kCtlMaxName) return Sys::fail(d::EINVAL_);
-  int name[kCtlMaxName] = {};
+  int name[kCtlMaxName];
   if (n && (!a[0] || !copy_in(name, a[0], static_cast<size_t>(n) * sizeof(int))))
     return Sys::fail(d::EFAULT_);
   if (n >= 2 && name[0] == 0 && name[1] == 3) {
@@ -774,36 +842,38 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       int e = sysctl_detail::write_oid_reply(a[2], a[3], oid, size, copy_in, copy_out);
       return e ? Sys::fail(e) : Sys::ok();
     };
-    char nm[256] = {};
+    char nm[256];
     size_t nl = static_cast<size_t>(a[5]);
     if (nl > sizeof nm) return Sys::fail(d::EINVAL_);
     if (nl && (!a[4] || !copy_in(nm, a[4], nl))) return Sys::fail(d::EFAULT_);
     while (nl && nm[nl - 1] == 0) --nl;
-    if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
-      return reply_oid(&kProcCpuType, sizeof kProcCpuType);
-    }
-    if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
-      return reply_oid(kIfCountOid, sizeof kIfCountOid);
-    }
-    if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
-      int oid = kResolve4Oid;
-      return reply_oid(&oid, sizeof oid);
-    }
-    if (nl == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, nl)) {
-      int oid = kDns4Oid;
-      return reply_oid(&oid, sizeof oid);
-    }
-    if (nl == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, nl))
-      return reply_oid(&kMotionOid, sizeof kMotionOid);
-    if (nl == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, nl))
-      return reply_oid(&kCellularOid, sizeof kCellularOid);
-    if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl)) {
-      int oid = kLocationOid;
-      return reply_oid(&oid, sizeof oid);
-    }
-    if (nl == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, nl)) {
-      int oid = kLocationWaitOid;
-      return reply_oid(&oid, sizeof oid);
+    if (nl && (nm[0] == 's' || nm[0] == 'n')) {
+      if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
+        return reply_oid(&kProcCpuType, sizeof kProcCpuType);
+      }
+      if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
+        return reply_oid(kIfCountOid, sizeof kIfCountOid);
+      }
+      if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
+        int oid = kResolve4Oid;
+        return reply_oid(&oid, sizeof oid);
+      }
+      if (nl == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, nl)) {
+        int oid = kDns4Oid;
+        return reply_oid(&oid, sizeof oid);
+      }
+      if (nl == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, nl))
+        return reply_oid(&kMotionOid, sizeof kMotionOid);
+      if (nl == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, nl))
+        return reply_oid(&kCellularOid, sizeof kCellularOid);
+      if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl)) {
+        int oid = kLocationOid;
+        return reply_oid(&oid, sizeof oid);
+      }
+      if (nl == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, nl)) {
+        int oid = kLocationWaitOid;
+        return reply_oid(&oid, sizeof oid);
+      }
     }
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
@@ -814,6 +884,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
         dv = &g_dyn[g_ndyn++];
         memcpy(dv->name, nm, nl);
         dv->name[nl] = 0;
+        dv->name_len = static_cast<uint16_t>(nl);
       }
       if (dv) {
         int oid = kDynBase + static_cast<int>(dv - g_dyn);
@@ -884,31 +955,35 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   constexpr size_t kMaxName = 256;
   const size_t nlen = static_cast<size_t>(a[1]);
   if (nlen > kMaxName) return Sys::fail(d::ENAMETOOLONG_);
-  char nm[kMaxName + 1] = {};
+  char nm[kMaxName + 1];
   if (nlen && (!a[0] || !copy_in(nm, a[0], nlen))) return Sys::fail(d::EFAULT_);
-  if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
-    return net_mib(kIfCountOid, 5, a[2], a[3]);
-  if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
-  if (a[1] == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, a[1])) return dns4(a);
-  if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
-    return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
-  if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);
-  if (a[1] == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, a[1])) return cellular_value(a);
-  if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1]))
-    return location_value(a, false, c.th);
-  if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))
-    return location_value(a, true, c.th);
-  const Entry* e = by_name(nm, a[1]);
+  nm[nlen] = 0;
+  if (nlen && (nm[0] == 'n' || nm[0] == 's')) {
+    if (nlen == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nlen))
+      return net_mib(kIfCountOid, 5, a[2], a[3]);
+    if (nlen == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nlen)) return resolve4(a);
+    if (nlen == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, nlen)) return dns4(a);
+    if (nlen == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nlen))
+      return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
+    if (nlen == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, nlen)) return motion_value(a);
+    if (nlen == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, nlen)) return cellular_value(a);
+    if (nlen == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nlen))
+      return location_value(a, false, c.th);
+    if (nlen == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, nlen))
+      return location_value(a, true, c.th);
+  }
+  const Entry* e = by_name(nm, nlen);
   if (!e) {
-    Dyn* dv = dyn_find(nm, a[1]);
-    if (a[4] && a[1] < sizeof g_dyn[0].name) {  // a write: remember it
+    Dyn* dv = dyn_find(nm, nlen);
+    if (a[4] && nlen < sizeof g_dyn[0].name) {  // a write: remember it
       uint32_t dlen = static_cast<uint32_t>(a[5] < sizeof dv->val ? a[5] : sizeof dv->val);
       uint8_t tmp[sizeof dv->val];
       if (dlen && !copy_in(tmp, a[4], dlen)) return Sys::fail(d::EFAULT_);
       if (!dv && g_ndyn < 64) {
         dv = &g_dyn[g_ndyn++];
-        memcpy(dv->name, nm, a[1]);
-        dv->name[a[1]] = 0;
+        memcpy(dv->name, nm, nlen);
+        dv->name[nlen] = 0;
+        dv->name_len = static_cast<uint16_t>(nlen);
       }
       if (dv) {
         memcpy(dv->val, tmp, dlen);
