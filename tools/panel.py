@@ -9,6 +9,7 @@
   tools/panel.py hold 0.5 0.5 [seconds]    # press and hold (default 0.6 s)
   tools/panel.py swipe 0.5 0.98 0.5 0.4 [seconds]
   tools/panel.py key power|volup|voldown|home   # press and release a button (home: a watch's crown)
+  tools/panel.py type TEXT                 # type ASCII text via a temporary virtual HID keyboard
   tools/panel.py crown 200                 # turn a watch's Digital Crown (negative: the other way)
   tools/panel.py wake                      # press the side button if the panel is off
   tools/panel.py watch DIR [seconds]       # saves every frame received meanwhile
@@ -33,11 +34,40 @@ import time
 import zlib
 
 FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
+KEYBOARD, KEYBOARD_KEY = 0x424B4449, 0x4B4B4449
 WHEEL = 0x52434449
 SENSOR_RATE = 0x52534449
 KEYBOARD_LEDS, GAMEPAD_LIGHTS, GAMEPAD_MOTOR = 0x4C4B4449, 0x4C474449, 0x56474449
 GAMEPAD_COLOR, GAMEPAD_ENABLE = 0x43474449, 0x45474449
 AUDIO = 0x55414449
+
+# Use the last virtual keyboard slot so a temporary CLI typing session does not
+# collide with a physical keyboard attached on slot 0 by the Android app.
+KEYBOARD_SLOT = 7
+KEYBOARD_PAGE = 0x07
+LEFT_SHIFT_USAGE = 0xE1
+KEYBOARD_ATTACH_FLAGS = 1 | (0xFF << 8)  # present + modifiers 0xE0..0xE7
+
+_HID_US_KEYMAP = {
+    **{chr(ord("a") + i): (0x04 + i, False) for i in range(26)},
+    **{chr(ord("A") + i): (0x04 + i, True) for i in range(26)},
+    **{chr(ord("1") + i): (0x1E + i, False) for i in range(9)},
+    "0": (0x27, False),
+    "!": (0x1E, True), "@": (0x1F, True), "#": (0x20, True), "$": (0x21, True), "%": (0x22, True),
+    "^": (0x23, True), "&": (0x24, True), "*": (0x25, True), "(": (0x26, True), ")": (0x27, True),
+    "\n": (0x28, False), "\t": (0x2B, False), " ": (0x2C, False),
+    "-": (0x2D, False), "_": (0x2D, True),
+    "=": (0x2E, False), "+": (0x2E, True),
+    "[": (0x2F, False), "{": (0x2F, True),
+    "]": (0x30, False), "}": (0x30, True),
+    "\\": (0x31, False), "|": (0x31, True),
+    ";": (0x33, False), ":": (0x33, True),
+    "'": (0x34, False), '"': (0x34, True),
+    "`": (0x35, False), "~": (0x35, True),
+    ",": (0x36, False), "<": (0x36, True),
+    ".": (0x37, False), ">": (0x37, True),
+    "/": (0x38, False), "?": (0x38, True),
+}
 
 
 def recv_exact(s, n):
@@ -145,6 +175,50 @@ def write_png(path, w, h, rgba):
 
 def touch(s, phase, x, y, finger=0):
     s.sendall(struct.pack("<3I2f", TOUCH, finger, phase, x, y))
+
+
+def encode_text(text):
+    """Map printable ASCII (plus newline/tab) to (usage, shift) USB HID keystrokes."""
+    if not text:
+        sys.exit(__doc__)
+    strokes = []
+    for ch in text:
+        mapped = _HID_US_KEYMAP.get(ch)
+        if mapped is None:
+            sys.exit(f"type: unsupported character {ch!r}")
+        strokes.append(mapped)
+    return strokes
+
+
+def keyboard_device(s, present, slot=KEYBOARD_SLOT):
+    flags = KEYBOARD_ATTACH_FLAGS if present else 0
+    uuid = b"idroid-panel-kbd" if present else b""
+    name = b"iDroid Panel Keyboard" if present else b""
+    s.sendall(struct.pack("<5I40s128s", KEYBOARD, slot, 0, 0, flags, uuid, name))
+
+
+def keyboard_key(s, usage, down, slot=KEYBOARD_SLOT):
+    s.sendall(struct.pack("<5I", KEYBOARD_KEY, slot, KEYBOARD_PAGE, usage, 1 if down else 0))
+
+
+def type_text(s, text):
+    strokes = encode_text(text)
+    keyboard_device(s, True)
+    try:
+        time.sleep(0.05)
+        for usage, shift in strokes:
+            if shift:
+                keyboard_key(s, LEFT_SHIFT_USAGE, True)
+                time.sleep(0.015)
+            keyboard_key(s, usage, True)
+            time.sleep(0.02)
+            keyboard_key(s, usage, False)
+            time.sleep(0.02)
+            if shift:
+                keyboard_key(s, LEFT_SHIFT_USAGE, False)
+                time.sleep(0.015)
+    finally:
+        keyboard_device(s, False)
 
 
 def panel_port():
@@ -305,6 +379,11 @@ def parse(argv):
                 sys.exit(__doc__)
             actions.append(("key", name))
             i += 2
+        elif cmd == "type":
+            text = argument(argv, i)
+            encode_text(text)
+            actions.append(("type", text))
+            i += 2
         elif cmd == "crown":
             total, = numbers(argv, i, 1)
             actions.append(("crown", total))
@@ -428,6 +507,9 @@ def _run_panel(s, actions):
             s.sendall(struct.pack("<5I", KEY, 0x0C, usage, 1, 0))
             time.sleep(0.08)
             s.sendall(struct.pack("<5I", KEY, 0x0C, usage, 0, 0))
+            acted = True
+        elif cmd == "type":
+            type_text(s, action[1])
             acted = True
         elif cmd == "crown":  # a watch's Digital Crown, turned: so far in all, in small steps
             total = action[1]

@@ -25,6 +25,7 @@ class ParseTest(unittest.TestCase):
                          [("swipe", 0.5, 0.98, 0.5, 0.4, 0.2)])
         self.assertEqual(panel.parse(["wake"]), [("wake",)])
         self.assertEqual(panel.parse(["key", "power"]), [("key", "power")])
+        self.assertEqual(panel.parse(["type", "Hi!\n"]), [("type", "Hi!\n")])
         self.assertEqual(panel.parse(["crown", "200"]), [("crown", 200.0)])
         self.assertEqual(panel.parse(["watch", "/tmp"]), [("watch", "/tmp", 10.0)])
         self.assertEqual(panel.parse(["watch", "/tmp", "3"]), [("watch", "/tmp", 3.0)])
@@ -70,6 +71,7 @@ class ParseTest(unittest.TestCase):
                      ["hold", "0.5", "0.5", "0"], ["hold", "0.5", "0.5", "-1"],
                      ["swipe", "0", "0", "1"], ["swipe", "0", "0", "1", "1", "abc"],
                      ["swipe", "0", "0", "1", "1", "0"], ["key", "nope"], ["key"],
+                     ["type"], ["type", ""], ["type", "héllo"], ["type", "a\x00b"],
                      ["crown"], ["watch"], ["watch", "/nonexistent-idroid-dir"],
                      ["save"], ["save", "/tmp", "0"], ["sleep"], ["sleep", "x"],
                      ["watch", "/tmp", "1.2.3"],
@@ -78,7 +80,12 @@ class ParseTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as caught:
                     panel.main(list(argv))
                 code = caught.exception.code
-                self.assertTrue(code == panel.__doc__ or str(code).endswith(": not a directory"), code)
+                self.assertTrue(
+                    code == panel.__doc__
+                    or str(code).endswith(": not a directory")
+                    or str(code).startswith("type: unsupported character "),
+                    code,
+                )
                 connect.assert_not_called()
 
     def test_a_good_command_line_still_reaches_the_panel(self):

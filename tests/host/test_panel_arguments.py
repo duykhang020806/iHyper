@@ -2,6 +2,7 @@
 """Check that a command line panel.py cannot run says so instead of crashing."""
 import os
 import socket
+import struct
 import sys
 import threading
 import unittest
@@ -161,6 +162,61 @@ class PanelArgumentsTest(unittest.TestCase):
             frames.return_value.cond = threading.Condition()
             panel.main(["sleep", "0"])
             self.assertEqual(client.fileno(), -1)
+
+    def test_type_attaches_types_and_detaches_virtual_keyboard(self):
+        sent = []
+
+        class Sock:
+            def setsockopt(self, *args):
+                pass
+
+            def sendall(self, data):
+                sent.append(data)
+
+            def shutdown(self, how):
+                pass
+
+            def close(self):
+                pass
+
+        with patch.object(panel.socket, "create_connection", return_value=Sock()), \
+                patch.object(panel, "Frames") as frames, patch.object(panel.time, "sleep"):
+            frames.return_value.cond = threading.Condition()
+            panel.main(["type", "Ab!"])
+
+        # Attach (188 B) + 'A' (4 IDKK) + 'b' (2 IDKK) + '!' (4 IDKK) + detach (188 B) = 12 packets.
+        self.assertEqual(len(sent), 12)
+        attach = struct.unpack("<5I40s128s", sent[0])
+        self.assertEqual(attach[:5], (panel.KEYBOARD, panel.KEYBOARD_SLOT, 0, 0, panel.KEYBOARD_ATTACH_FLAGS))
+        self.assertTrue(attach[5].startswith(b"idroid-panel-kbd\x00"))
+        self.assertTrue(attach[6].startswith(b"iDroid Panel Keyboard\x00"))
+
+        keys = [struct.unpack("<5I", pkt) for pkt in sent[1:-1]]
+        self.assertEqual(
+            [(k[0], k[1], k[2], k[3], k[4]) for k in keys],
+            [
+                (panel.KEYBOARD_KEY, panel.KEYBOARD_SLOT, 0x07, 0xE1, 1),  # Shift down
+                (panel.KEYBOARD_KEY, panel.KEYBOARD_SLOT, 0x07, 0x04, 1),  # 'A' down
+                (panel.KEYBOARD_KEY, panel.KEYBOARD_SLOT, 0x07, 0x04, 0),  # 'A' up
+                (panel.KEYBOARD_KEY, panel.KEYBOARD_SLOT, 0x07, 0xE1, 0),  # Shift up
+                (panel.KEYBOARD_KEY, panel.KEYBOARD_SLOT, 0x07, 0x05, 1),  # 'b' down
+                (panel.KEYBOARD_KEY, panel.KEYBOARD_SLOT, 0x07, 0x05, 0),  # 'b' up
+                (panel.KEYBOARD_KEY, panel.KEYBOARD_SLOT, 0x07, 0xE1, 1),  # Shift down
+                (panel.KEYBOARD_KEY, panel.KEYBOARD_SLOT, 0x07, 0x1E, 1),  # '!' down
+                (panel.KEYBOARD_KEY, panel.KEYBOARD_SLOT, 0x07, 0x1E, 0),  # '!' up
+                (panel.KEYBOARD_KEY, panel.KEYBOARD_SLOT, 0x07, 0xE1, 0),  # Shift up
+            ],
+        )
+
+        detach = struct.unpack("<5I40s128s", sent[-1])
+        self.assertEqual(detach[:5], (panel.KEYBOARD, panel.KEYBOARD_SLOT, 0, 0, 0))
+
+    def test_type_rejects_empty_or_unsupported_before_connecting(self):
+        for bad in ("", "café", "a\x07b"):
+            with self.subTest(bad=bad), patch.object(panel.socket, "create_connection") as connect:
+                with self.assertRaises(SystemExit):
+                    panel.main(["type", bad])
+                connect.assert_not_called()
 
 
 if __name__ == "__main__":
