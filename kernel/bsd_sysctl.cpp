@@ -147,6 +147,46 @@ const Entry kHwOptionalEntries[] = {
 constexpr int kHwOptionalCount = sizeof kHwOptionalEntries / sizeof kHwOptionalEntries[0];
 constexpr int kHwOptionalBase = 0x1800;
 
+uint32_t fnv1a_name(const char* s, size_t len) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= static_cast<unsigned char>(s[i]);
+    h *= 16777619u;
+  }
+  return h;
+}
+
+// Kept self-contained (no references to kEntries) so host tests like sysctltest.cpp
+// can call by_hw_optional_name() without pulling in unrelated kernel subsystems.
+struct HwOptionalNameTable {
+  static constexpr uint32_t kSize = 128;
+  static constexpr uint32_t kMask = kSize - 1;
+  static_assert(kHwOptionalCount < kSize / 2, "HwOptionalNameTable load factor");
+  struct Slot {
+    const Entry* e = nullptr;
+    uint16_t len = 0;
+  };
+  Slot slots[kSize]{};
+  HwOptionalNameTable() {
+    for (const auto& e : kHwOptionalEntries) {
+      const size_t elen = strlen(e.name);
+      uint32_t idx = fnv1a_name(e.name, elen) & kMask;
+      while (slots[idx].e) idx = (idx + 1) & kMask;
+      slots[idx] = {&e, static_cast<uint16_t>(elen)};
+    }
+  }
+};
+
+const Entry* by_hw_optional_name(const char* n, size_t len) {
+  static const HwOptionalNameTable kTable;
+  uint32_t idx = fnv1a_name(n, len) & HwOptionalNameTable::kMask;
+  while (const Entry* e = kTable.slots[idx].e) {
+    if (kTable.slots[idx].len == len && memcmp(e->name, n, len) == 0) return e;
+    idx = (idx + 1) & HwOptionalNameTable::kMask;
+  }
+  return nullptr;
+}
+
 const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
     {"kern.osrelease", {1, 2}, [] { return str("27.2.0"); }},
@@ -306,61 +346,35 @@ bool entry_visible(const Entry& e) {
   return cpu_topo::info().heterogeneous || strncmp(e.name, "hw.perflevel1.", 14) != 0;
 }
 
-uint32_t fnv1a_name(const char* s, size_t len) {
-  uint32_t h = 2166136261u;
-  for (size_t i = 0; i < len; ++i) {
-    h ^= static_cast<unsigned char>(s[i]);
-    h *= 16777619u;
-  }
-  return h;
-}
-
-struct SysctlNameTable {
+struct MainEntryNameTable {
   static constexpr uint32_t kSize = 512;
   static constexpr uint32_t kMask = kSize - 1;
-  static_assert(kHwOptionalCount + kCount < kSize / 2, "SysctlNameTable load factor");
+  static_assert(kCount < kSize / 2, "MainEntryNameTable load factor");
   struct Slot {
     const Entry* e = nullptr;
     uint16_t len = 0;
-    bool check_visible = false;
   };
   Slot slots[kSize]{};
-  void insert(const Entry& e, bool check_visible) {
-    const size_t elen = strlen(e.name);
-    uint32_t idx = fnv1a_name(e.name, elen) & kMask;
-    while (slots[idx].e) idx = (idx + 1) & kMask;
-    slots[idx] = {&e, static_cast<uint16_t>(elen), check_visible};
-  }
-  SysctlNameTable() {
-    for (const auto& e : kHwOptionalEntries) insert(e, false);
-    for (const auto& e : kEntries) insert(e, true);
+  MainEntryNameTable() {
+    for (const auto& e : kEntries) {
+      const size_t elen = strlen(e.name);
+      uint32_t idx = fnv1a_name(e.name, elen) & kMask;
+      while (slots[idx].e) idx = (idx + 1) & kMask;
+      slots[idx] = {&e, static_cast<uint16_t>(elen)};
+    }
   }
 };
 
-const SysctlNameTable& sysctl_name_table() {
-  static const SysctlNameTable kNameTable;
-  return kNameTable;
-}
-
-const Entry* by_hw_optional_name(const char* n, size_t len) {
-  const auto& tbl = sysctl_name_table();
-  uint32_t idx = fnv1a_name(n, len) & SysctlNameTable::kMask;
-  while (const Entry* e = tbl.slots[idx].e) {
-    if (tbl.slots[idx].len == len && memcmp(e->name, n, len) == 0) {
-      return (e >= kHwOptionalEntries && e < kHwOptionalEntries + kHwOptionalCount) ? e : nullptr;
-    }
-    idx = (idx + 1) & SysctlNameTable::kMask;
-  }
-  return nullptr;
-}
-
 const Entry* by_name(const char* n, size_t len) {
-  const auto& tbl = sysctl_name_table();
-  uint32_t idx = fnv1a_name(n, len) & SysctlNameTable::kMask;
-  while (const Entry* e = tbl.slots[idx].e) {
-    if (tbl.slots[idx].len == len && memcmp(e->name, n, len) == 0)
-      return (!tbl.slots[idx].check_visible || entry_visible(*e)) ? e : nullptr;
-    idx = (idx + 1) & SysctlNameTable::kMask;
+  if (len >= 12 && memcmp(n, "hw.optional.", 12) == 0) {
+    if (const Entry* e = by_hw_optional_name(n, len)) return e;
+  }
+  static const MainEntryNameTable kTable;
+  uint32_t idx = fnv1a_name(n, len) & MainEntryNameTable::kMask;
+  while (const Entry* e = kTable.slots[idx].e) {
+    if (kTable.slots[idx].len == len && memcmp(e->name, n, len) == 0)
+      return entry_visible(*e) ? e : nullptr;
+    idx = (idx + 1) & MainEntryNameTable::kMask;
   }
   return nullptr;
 }
