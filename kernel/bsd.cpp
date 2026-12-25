@@ -2248,6 +2248,10 @@ MutexGrant g_mutex_grants[kMutexSlots];
 std::atomic<bool> g_mutex_grants_dirty{false};
 
 MutexGrant* mutex_slot(uint64_t m) {
+  // Publish dirtiness before exposing any slot in g_mutex_grants so a concurrent
+  // fork cannot inherit a populated slot while observing g_mutex_grants_dirty == false.
+  if (!g_mutex_grants_dirty.load(std::memory_order_relaxed))
+    g_mutex_grants_dirty.store(true, std::memory_order_release);
   uint32_t h = static_cast<uint32_t>((m >> 3) * 2654435761u) % kMutexSlots;
   for (int i = 0; i < kMutexSlots; ++i) {
     MutexGrant& g = g_mutex_grants[(h + i) % kMutexSlots];
@@ -2255,11 +2259,7 @@ MutexGrant* mutex_slot(uint64_t m) {
     if (cur == m) return &g;
     if (cur == 0) {
       uint64_t zero = 0;
-      if (g.addr.compare_exchange_strong(zero, m) || zero == m) {
-        if (!g_mutex_grants_dirty.load(std::memory_order_relaxed))
-          g_mutex_grants_dirty.store(true, std::memory_order_release);
-        return &g;
-      }
+      if (g.addr.compare_exchange_strong(zero, m) || zero == m) return &g;
     }
   }
   return nullptr;
@@ -2335,6 +2335,7 @@ void rw_table_unlock() { g_rw_lock.unlock(); }
 
 // The lock's queue, made if it has none. Null when every queue has waiters.
 RwQueue* rw_queue(uint64_t addr) {
+  g_rw_queues_dirty = true;
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
   RwQueue* spare = nullptr;
@@ -2357,7 +2358,6 @@ RwQueue* rw_queue(uint64_t addr) {
   spare->init_cleared = false;
   spare->addr = addr;
   spare->used_at = now.tv_sec;
-  g_rw_queues_dirty = true;
   return spare;
 }
 
@@ -2756,7 +2756,7 @@ void reset_sync_after_fork() {
   }
   if (g_rw_queues_dirty) {
     for (auto& q : g_rw_queues)
-      if (q.addr) q = RwQueue{};
+      if (q.addr || q.in_use() || q.used_at || q.init_cleared) q = RwQueue{};
     g_rw_queues_dirty = false;
   }
   g_rw_lock.reset_after_fork();
