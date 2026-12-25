@@ -33,8 +33,11 @@ class RegionNotes {
   // The memory of [lo, hi) goes, or becomes something else.
   void forget(uint64_t lo, uint64_t hi) {
     if (hi <= lo) return;
-    if (active_.load(std::memory_order_acquire) == 0 &&
-        adding_.load(std::memory_order_acquire) == 0)
+    // Check adding_ before active_: add() publishes active_ (release) before
+    // decrementing adding_ (release), so observing adding_ == 0 guarantees any
+    // completed add() is visible in active_.
+    if (adding_.load(std::memory_order_acquire) == 0 &&
+        active_.load(std::memory_order_acquire) == 0)
       return;
     Guard g(lock_);
     uint64_t mask = drop_locked(lo, hi);

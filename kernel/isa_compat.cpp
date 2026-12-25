@@ -464,10 +464,11 @@ void note_image(uint64_t header, uint64_t len) {
 }
 
 void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
+  const uint64_t end = len > UINT64_MAX - dst ? UINT64_MAX : dst + len;
   RangesUpdateScope scope;
   Hold hold(g_ranges_lock);
   g_ranges.copy(src, dst, len);
-  note_ranges_bounds_locked(dst, dst + len);
+  note_ranges_bounds_locked(dst, end);
   g_ranges_count.store(g_ranges.count, std::memory_order_release);
 }
 
