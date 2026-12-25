@@ -597,13 +597,42 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 	return fixed, nil
 }
 
-func rewriteTpidrro(b []byte, m mapping) int {
+func rewriteTpidrroRange(b []byte, start, end uint64) int {
 	n := 0
-	for off := m.foff; off+4 <= m.foff+m.size; off += 4 {
+	for off := start; off+4 <= end; off += 4 {
 		if w := le.Uint32(b[off:]); w&mrsTpidrroMask == mrsTpidrro {
 			le.PutUint32(b[off:], movFromX18|(w&0x1F))
 			n++
 		}
+	}
+	return n
+}
+
+func rewriteTpidrro(b []byte, m mapping) int {
+	return rewriteTpidrroRange(b, m.foff, m.foff+m.size)
+}
+
+// rewriteTpidrroGaps rewrites any mrs xN, tpidrro_el0 instructions in m outside the
+// already-processed 4-byte-aligned ranges in covered (headers, libcorecrypto, stubs, data).
+func rewriteTpidrroGaps(b []byte, m mapping, covered [][2]uint64) int {
+	if len(covered) == 0 {
+		return rewriteTpidrro(b, m)
+	}
+	if len(covered) > 1 {
+		sort.Slice(covered, func(i, j int) bool { return covered[i][0] < covered[j][0] })
+	}
+	n := 0
+	cur, end := m.foff, m.foff+m.size
+	for _, r := range covered {
+		if r[0] > cur {
+			n += rewriteTpidrroRange(b, cur, min(r[0], end))
+		}
+		if r[1] > cur {
+			cur = min(r[1], end)
+		}
+	}
+	if cur < end {
+		n += rewriteTpidrroRange(b, cur, end)
 	}
 	return n
 }
@@ -784,17 +813,47 @@ func rewriteStubs(b []byte, m mapping) int {
 	return n
 }
 
+// rewriteTopByteMask returns a 256-bit lookup table of ARM64 top bytes (w >> 24)
+// that can match any instruction rewritten or recorded in rewriteImage.
+func rewriteTopByteMask(o Options, wantTpidrro bool) [4]uint64 {
+	var mask [4]uint64
+	set := func(b uint32) { mask[b>>6] |= 1 << (b & 63) }
+	if wantTpidrro {
+		set(0xD5) // mrs xN, tpidrro_el0
+	}
+	set(0xD6) // retaa, retab, braaz, brabz, blraaz, blrabz
+	set(0xD7) // braa, brab, blraa, blrab
+	set(0xDA) // pacia..autdb, paciza..autdzb, xpacd, xpaci
+	set(0xF8) // ldraa, ldrab (and 64-bit ldapr)
+	if o.Ldar {
+		set(0x38)
+		set(0x78)
+		set(0xB8)
+	}
+	if o.NoLse2 {
+		set(0xCA) // bucketSign (eor x10, x10, x1)
+	}
+	if o.SoftPacga {
+		set(0x9A) // pacga
+	}
+	return mask
+}
+
 // rewriteCode rewrites the instruction sections of the images whose Mach-O header lies in
 // the executable mapping m (an image's __TEXT, header first, is in one mapping), and for
 // a host without PAuth the stubs of a mapping without any. Collect TPIDRRO_EL0 reads
 // on the same pass, before rewriteTpidrro makes them indistinguishable from ordinary moves.
 func rewriteCode(b []byte, m mapping, o Options, tsd *[]uint64) int {
+	return rewriteCodePass(b, m, o, tsd, nil)
+}
+
+func rewriteCodePass(b []byte, m mapping, o Options, tsd *[]uint64, covered *[][2]uint64) int {
 	n, images := 0, 0
 	end := m.foff + m.size
 	for h := m.foff; h+32 <= end; h += 0x1000 {
 		if le.Uint32(b[h:]) == machMagic64 && le.Uint32(b[h+4:]) == cpuTypeArm64 {
 			images++
-			n += rewriteImage(b, m, h, o, tsd)
+			n += rewriteImagePass(b, m, h, o, tsd, covered)
 		}
 	}
 	if images == 0 && o.NoPauth {
@@ -806,6 +865,10 @@ func rewriteCode(b []byte, m mapping, o Options, tsd *[]uint64) int {
 // rewriteImage rewrites the instruction sections, as far as they lie in m, of the image whose
 // Mach-O header is at h in the file.
 func rewriteImage(b []byte, m mapping, h uint64, o Options, tsd *[]uint64) int {
+	return rewriteImagePass(b, m, h, o, tsd, nil)
+}
+
+func rewriteImagePass(b []byte, m mapping, h uint64, o Options, tsd *[]uint64, covered *[][2]uint64) int {
 	n, end := 0, m.foff+m.size
 	ncmds, cmdsEnd := le.Uint32(b[h+16:]), h+32+uint64(le.Uint32(b[h+20:]))
 	if cmdsEnd > end {
@@ -840,10 +903,21 @@ func rewriteImage(b []byte, m mapping, h uint64, o Options, tsd *[]uint64) int {
 			record := tsd != nil && executable && flags&sectInstrPure != 0 && addr&3 == 0 &&
 				addr >= seg && ssize <= sizeVM && addr-seg <= sizeVM-ssize
 			from := m.foff + addr - m.addr
+			inlineTpidrro := covered != nil && (from-m.foff)&3 == 0
+			keep := rewriteTopByteMask(o, record || inlineTpidrro)
 			for off := from; off+4 <= from+ssize; off += 4 {
 				w := le.Uint32(b[off:])
-				if record && w&mrsTpidrroMask == mrsTpidrro && w&31 != 31 {
-					*tsd = append(*tsd, (addr+off-from)<<5|uint64(w&31))
+				if hi := w >> 24; keep[hi>>6]&(1<<(hi&63)) == 0 {
+					continue
+				}
+				if (record || inlineTpidrro) && w&mrsTpidrroMask == mrsTpidrro {
+					if record && w&31 != 31 {
+						*tsd = append(*tsd, (addr+off-from)<<5|uint64(w&31))
+					}
+					if inlineTpidrro {
+						le.PutUint32(b[off:], movFromX18|(w&0x1F))
+					}
+					continue
 				}
 				p := plainPauth(w)
 				if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
@@ -862,6 +936,9 @@ func rewriteImage(b []byte, m mapping, h uint64, o Options, tsd *[]uint64) int {
 					le.PutUint32(b[off:], p)
 					n++
 				}
+			}
+			if inlineTpidrro && ssize >= 4 {
+				*covered = append(*covered, [2]uint64{from, from + (ssize &^ 3)})
 			}
 		}
 	}
@@ -1425,11 +1502,12 @@ func prepareCacheFile(path string, o Options, patch bool) error {
 		for _, m := range plain {
 			if m.initp&4 != 0 {
 				var sites []uint64
-				rewriteCode(b, m, o, &sites)
+				var covered [][2]uint64
+				rewriteCodePass(b, m, o, &sites, &covered)
 				if err := writeTSDIndex(filepath.Dir(path), b[0x58:0x68], m.addr, sites); err != nil {
 					return err
 				}
-				rewriteTpidrro(b, m)
+				rewriteTpidrroGaps(b, m, covered)
 			}
 		}
 		if patch {

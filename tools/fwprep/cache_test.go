@@ -1440,3 +1440,79 @@ func TestCloneCachePreservesSource(t *testing.T) {
 		t.Fatalf("copied cache: %q, %v", b, err)
 	}
 }
+
+func TestRewriteCodeFusedMatchesTwoPass(t *testing.T) {
+	opts := []Options{
+		{},
+		{NoPauth: true},
+		{Ldar: true},
+		{NoLse2: true},
+		{SoftPacga: true},
+		{NoPauth: true, Ldar: true, NoLse2: true, SoftPacga: true},
+	}
+	for _, name := range []string{"/usr/lib/libobjc.A.dylib", "/usr/lib/system/libcorecrypto.dylib"} {
+		for _, o := range opts {
+			b1, m := pauthImage(name)
+			// Populate representative instructions inside the code section and an mrs tpidrro in a gap.
+			code := m.foff + 0x1000
+			insns := []uint32{
+				0x910003FD, // ordinary mov/add (pre-filtered)
+				mrsTpidrro | 8,
+				mrsTpidrro | 31, // xzr: rewritten, not recorded in TSD index
+				insnRetaa,
+				0xD71F0A11, // braa x16, x17
+				0xDAC10020, // pacia x0, x1
+				0xDAC143E0, // xpaci x0
+				0xF8200420, // ldraa x0, [x1]
+				0x38BFC020, // ldaprb w0, [x1]
+				0x78BFC020, // ldaprh w0, [x1]
+				0xB8BFC020, // ldapr w0, [x1]
+				0xF8BFC020, // ldapr x0, [x1]
+				0x9AC23020, // pacga x0, x1, x2
+				bucketLoad,
+				bucketCompare,
+				branchNE | (2 << 5),
+				bucketSign,
+				0xD503201F,
+				cbzX9 | (1 << 5),
+			}
+			// Expand __TEXT segment and __text section so all 19 instructions are executable & TSD-recorded.
+			lc := m.foff + 32
+			binary.LittleEndian.PutUint64(b1[lc+24:], m.addr)
+			binary.LittleEndian.PutUint64(b1[lc+32:], m.size)
+			binary.LittleEndian.PutUint32(b1[lc+60:], 5) // VM_PROT_READ | VM_PROT_EXECUTE
+			binary.LittleEndian.PutUint64(b1[lc+72+40:], uint64(len(insns)*4))
+			for i, w := range insns {
+				binary.LittleEndian.PutUint32(b1[code+uint64(i)*4:], w)
+			}
+			// Gap outside the code section (still inside mapping m): must be rewritten by rewriteTpidrroGaps.
+			binary.LittleEndian.PutUint32(b1[m.foff+0x800:], mrsTpidrro|9)
+			b2 := append([]byte(nil), b1...)
+
+			var sites1, sites2 []uint64
+			n1 := rewriteCode(b1, m, o, &sites1)
+			rewriteTpidrro(b1, m)
+
+			var covered [][2]uint64
+			n2 := rewriteCodePass(b2, m, o, &sites2, &covered)
+			rewriteTpidrroGaps(b2, m, covered)
+
+			if n1 != n2 {
+				t.Fatalf("%s %+v: rewrite count %d != %d", name, o, n2, n1)
+			}
+			if !bytes.Equal(b1, b2) {
+				t.Fatalf("%s %+v: fused output differs from two-pass output", name, o)
+			}
+			if !slices.Equal(sites1, sites2) {
+				t.Fatalf("%s %+v: TSD sites %x != %x", name, o, sites2, sites1)
+			}
+			wantSites := 1
+			if codeKeep[name] {
+				wantSites = 0
+			}
+			if len(sites2) != wantSites {
+				t.Fatalf("%s %+v: got %d TSD sites, want %d", name, o, len(sites2), wantSites)
+			}
+		}
+	}
+}
