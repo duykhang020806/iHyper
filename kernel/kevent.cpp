@@ -318,7 +318,8 @@ void wl_hash_insert(uint64_t id, int kq) {
 int g_epoll = -1;
 constexpr int kSockBits = 65536;
 uint64_t g_sock_connecting[kSockBits / 64];
-uint64_t g_fd_in_epoll[kSockBits / 64];  // non-edge fds currently registered in g_epoll (g_lock)
+uint64_t g_fd_in_epoll[kSockBits / 64];        // non-edge fds currently registered in g_epoll (g_lock)
+uint64_t g_fd_disarmed_epoll[kSockBits / 64];  // subset currently disarmed by EPOLLONESHOT (g_lock)
 auto& g_waiting = g_t->waiting;
 int g_nwaiting;
 uint64_t g_next_socket;
@@ -354,6 +355,17 @@ inline void set_fd_in_epoll(int fd, bool on) {
   uint64_t bit = 1ull << (fd & 63);
   if (on) g_fd_in_epoll[fd >> 6] |= bit;
   else g_fd_in_epoll[fd >> 6] &= ~bit;
+}
+
+inline bool fd_disarmed_epoll(int fd) {
+  return fd >= 0 && fd < kSockBits && (g_fd_disarmed_epoll[fd >> 6] & (1ull << (fd & 63)));
+}
+
+inline void set_fd_disarmed_epoll(int fd, bool on) {
+  if (fd < 0 || fd >= kSockBits) return;
+  uint64_t bit = 1ull << (fd & 63);
+  if (on) g_fd_disarmed_epoll[fd >> 6] |= bit;
+  else g_fd_disarmed_epoll[fd >> 6] &= ~bit;
 }
 
 inline void mark_kq_fd(int fd) {
@@ -662,12 +674,14 @@ void set_epoll_events(int fd, uint32_t events) {
     if (fd < 0 || fd >= kSockBits || fd_in_epoll(fd)) {
       epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
       set_fd_in_epoll(fd, false);
+      set_fd_disarmed_epoll(fd, false);
     }
     return;
   }
   epoll_event ev{};
   ev.data.fd = fd;
   ev.events = events | EPOLLONESHOT;
+  set_fd_disarmed_epoll(fd, false);
   if (fd_in_epoll(fd)) {
     if (epoll_ctl(g_epoll, EPOLL_CTL_MOD, fd, &ev) == 0) return;
     if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) == 0) return;
@@ -814,9 +828,11 @@ void* epoll_main(void*) {
         }
         activate(j);
       }
-      // EPOLLONESHOT already disarmed fd; keep the registration so the next re-arm
-      // only needs EPOLL_CTL_MOD instead of DEL + failing MOD + ADD.
+      // EPOLLONESHOT already disarmed fd; keep bitmap-tracked registrations so the next
+      // re-arm only needs EPOLL_CTL_MOD. Delete high fds immediately so none survive exec.
       if (remaining) set_epoll_events(fd, remaining);
+      else if (fd >= 0 && fd < kSockBits) set_fd_disarmed_epoll(fd, true);
+      else set_epoll_events(fd, 0);
     }
   }
   return nullptr;
@@ -1286,8 +1302,9 @@ void drop(int i) {
     k.in_epoll = false;
     update_epoll(efd);
   } else if ((k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE || k.kev.filter == EVFILT_SOCK) &&
-             k.edge_fd < 0 && (efd >= kSockBits || fd_in_epoll(efd))) {
-    update_epoll(efd);
+             k.edge_fd < 0 && fd_disarmed_epoll(efd)) {
+    // Disarmed means no other knote on efd is armed in epoll; delete directly without scanning.
+    set_epoll_events(efd, 0);
   }
   detach_knote(i);
   // A posted signal wakes this process's watcher only while it has a signal watch.
@@ -2482,6 +2499,7 @@ void fd_replaced(int fd) {
   KevHold h;
   forget_socket(fd);
   set_fd_in_epoll(fd, false);
+  set_fd_disarmed_epoll(fd, false);
   update_epoll(fd);  // the old file's registration went with it: ADD takes the new one
   // Loopback conversion replaces every alias, including the edge duplicate.
   // Wait for that duplicate's own dup3 before registering the new socket.
@@ -2595,9 +2613,12 @@ static void reset_queues(bool exec) {
         bits &= bits - 1;
       }
       g_fd_in_epoll[w] = 0;
+      g_fd_disarmed_epoll[w] = 0;
     }
   } else {
     for (auto& w : g_fd_in_epoll)
+      if (w) w = 0;
+    for (auto& w : g_fd_disarmed_epoll)
       if (w) w = 0;
   }
   for (auto& w : g_kq_fd_bits)

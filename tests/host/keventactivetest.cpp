@@ -1261,7 +1261,7 @@ void test_timer_overflow_saturation() {
 void test_lazy_eventfd_and_persistent_epoll() {
   trap::Sys r = kqueue_create();
   check(!r.err, "lazy-efd: kqueue_create");
-  int kq_fd = static_cast<int>(r.x0);
+  int kq_fd = static_cast<int>(r.v0);
   int kq = kq_from_fd(kq_fd);
   check(kq >= 0 && is_kqueue(kq_fd), "lazy-efd: kq registered");
 
@@ -1298,8 +1298,8 @@ void test_lazy_eventfd_and_persistent_epoll() {
   trap::Sys r_inner = kqueue_create();
   trap::Sys r_outer = kqueue_create();
   check(!r_inner.err && !r_outer.err, "lazy-efd: nested kqueues");
-  int inner_fd = static_cast<int>(r_inner.x0);
-  int outer_fd = static_cast<int>(r_outer.x0);
+  int inner_fd = static_cast<int>(r_inner.v0);
+  int outer_fd = static_cast<int>(r_outer.v0);
   Event64 inner_add{402, EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER, 0, 0, {}};
   check(kevent64_call(inner_fd, &inner_add, 1, nullptr, 0, 0) == 0, "lazy-efd: inner trigger");
   Event64 watch_inner{static_cast<uint64_t>(inner_fd), EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0, {}};
@@ -1326,13 +1326,15 @@ void test_lazy_eventfd_and_persistent_epoll() {
           "persist-epoll: collect pipe");
     check(read(p[0], &c, 1) == 1, "persist-epoll: read");
     KevHold h;
-    check(fd_in_epoll(p[0]), "persist-epoll: fd stays registered while disarmed");
+    check(fd_in_epoll(p[0]) && fd_disarmed_epoll(p[0]),
+          "persist-epoll: fd stays registered and marked disarmed");
   }
   Event64 pipe_del{static_cast<uint64_t>(p[0]), EVFILT_READ, EV_DELETE, 0, 0, 0, {}};
   check(kevent64_call(kq_fd, &pipe_del, 1, nullptr, 0, 0) == 0, "persist-epoll: delete pipe");
   {
     KevHold h;
-    check(!fd_in_epoll(p[0]), "persist-epoll: EV_DELETE clears epoll registration");
+    check(!fd_in_epoll(p[0]) && !fd_disarmed_epoll(p[0]),
+          "persist-epoll: EV_DELETE clears epoll registration");
   }
   fd_closed(p[0]);
   close(p[0]);
