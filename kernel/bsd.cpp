@@ -1847,6 +1847,12 @@ uint64_t g_dev_synth_next_group = 1;
 Lock g_dev_synth_lock;
 std::vector<DevSynthState> g_dev_synth;
 std::atomic<uint32_t> g_dev_synth_count{0};
+std::atomic<uint32_t> g_dev_synth_in_progress{0};
+
+struct DevSynthScope {
+  DevSynthScope() { g_dev_synth_in_progress.fetch_add(1, std::memory_order_acq_rel); }
+  ~DevSynthScope() { g_dev_synth_in_progress.fetch_sub(1, std::memory_order_release); }
+};
 
 DevSynthState* dev_synth_find(int fd) {
   for (auto& st : g_dev_synth)
@@ -1855,7 +1861,9 @@ DevSynthState* dev_synth_find(int fd) {
 }
 
 void dev_synth_drop(int fd) {
-  if (g_dev_synth_count.load(std::memory_order_acquire) == 0) return;
+  if (g_dev_synth_count.load(std::memory_order_acquire) == 0 &&
+      g_dev_synth_in_progress.load(std::memory_order_acquire) == 0)
+    return;
   Hold hold(g_dev_synth_lock);
   std::erase_if(g_dev_synth, [fd](const DevSynthState& st) { return st.fd == fd; });
   g_dev_synth_count.store(static_cast<uint32_t>(g_dev_synth.size()), std::memory_order_release);
@@ -1881,6 +1889,7 @@ void dev_synth_sync_group(const DevSynthState& src) {
 void dev_synth_duplicated(int from, int to) {
   char dir[path::kMax];
   const bool is_dev = fd_guest_path(from, dir) && !strcmp(dir, "/dev");
+  DevSynthScope scope;
   Hold hold(g_dev_synth_lock);
   DevSynthState copy;
   bool have = false;
@@ -2058,6 +2067,7 @@ Sys do_getdirentries64(const uint64_t* a) {
   int64_t base = 0;
   int64_t n;
   if (is_dev) {
+    DevSynthScope scope;
     Hold hold(g_dev_synth_lock);
     struct stat fst;
     const bool have_stat = fstat(fd, &fst) == 0;
@@ -2653,6 +2663,7 @@ void open_after_fork(bool child) {
     g_pending_pipe_dups.clear();
     g_opening = 0;
     g_execing = false;
+    g_dev_synth_in_progress.store(0, std::memory_order_relaxed);
   }
   g_dev_synth_lock.unlock();
   g_open_lock.unlock();
@@ -2753,6 +2764,7 @@ bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+  g_has_linger = new (shm::alloc(sizeof(std::atomic<uint32_t>))) std::atomic<uint32_t>(0);
 }
 
 void reset_sync_after_fork() {
@@ -2778,7 +2790,7 @@ int close_guest_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(fd));
   fd_replaced(fd);
-  if (!g_has_linger.load(std::memory_order_acquire)) {
+  if (g_has_linger && g_has_linger->load(std::memory_order_acquire) == 0) {
     Hold hold(g_open_lock);
     if (fd >= 0 && fd == g_collector_fd) {
       errno = EBADF;

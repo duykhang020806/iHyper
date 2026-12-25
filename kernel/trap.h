@@ -63,8 +63,16 @@ void necp_duplicated(int from, int to, bool clofork = false, bool fileport = fal
 int necp_clofork(int fd, int flags = -1);
 void net_fd_closed(int fd);
 bool net_is_internal_fd(int fd);
-inline std::atomic<bool> g_has_linger{false};
-inline void note_linger_socket() { g_has_linger.store(true, std::memory_order_release); }
+// Shared across all guest processes (allocated in init_status_lock() before the first fork):
+// set to 1 before any positive SO_LINGER is applied so shared sockets across fork/SCM_RIGHTS/
+// fileport never wait under g_open_lock. Null in standalone host tests (falls back to change_fd).
+inline std::atomic<uint32_t>* g_has_linger = nullptr;
+inline void note_linger_socket() {
+  if (g_has_linger) g_has_linger->store(1, std::memory_order_release);
+}
+// Set when a descriptor is imported from another process (e.g. fileport_makefd) so private
+// loopback cleanup falls back to live probing for imported descriptors.
+inline std::atomic<bool> g_net_lo_imported{false};
 bool icmp_poll_err_is_readable(int fd);
 ssize_t icmp_format_errqueue_packet(int fd, uint8_t ee_type, uint8_t ee_code, uint32_t offender_ip,
                                     uint32_t orig_dst_ip, const uint8_t* err_payload,

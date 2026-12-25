@@ -2349,7 +2349,6 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
         set_local_dgram(fds[i], local_dgram_probe(fds[i]));
         meta_install_fresh(fds[i], false);
         g_lo_overflow.store(true, std::memory_order_release);
-        trap::note_linger_socket();
         if (received_fds) received_fds->push_back(fds[i]);
       }
       at = std::min(room, darwin_cmsg_align(clen) + at);
@@ -3618,9 +3617,10 @@ Sys socket_linger(int fd, const uint64_t* a, bool get, bool ticks) {
   if (value.l_linger < 0 || value.l_linger > (ticks ? INT16_MAX : INT16_MAX / 100))
     return Sys::fail(d::err(EDOM));
   if (ticks) value.l_linger = (value.l_linger + 99) / 100;
-  int r = setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value);
-  if (r == 0 && value.l_onoff && value.l_linger > 0) trap::note_linger_socket();
-  return host(r);
+  // Publish before setsockopt so no peer process sharing this socket can begin
+  // a fast-path close under g_open_lock once positive SO_LINGER takes effect.
+  if (value.l_onoff && value.l_linger > 0) trap::note_linger_socket();
+  return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value));
 }
 
 // A new socket's low-water marks on XNU: one mbuf cluster to send (or the buffer, if smaller),
@@ -5592,7 +5592,9 @@ void necp_reset(NecpReset how) {
 // over by the next socket for the port (lo_convert).
 int net_lo_closing(int fd) {
   if (!g_has_loopback.load(std::memory_order_acquire)) return -1;
-  if (!g_lo_overflow.load(std::memory_order_acquire) && !take_lo_fd(fd)) return -1;
+  if (!g_lo_overflow.load(std::memory_order_acquire) &&
+      !trap::g_net_lo_imported.load(std::memory_order_acquire) && !take_lo_fd(fd))
+    return -1;
   return lo_bound_port(fd);
 }
 
