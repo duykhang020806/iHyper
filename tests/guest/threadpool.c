@@ -94,7 +94,7 @@ static void* burn_cpu(void* arg) {
   struct timespec t0, now;
   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
   volatile uint64_t acc = 0;
-  for (;;) {
+  for (int rounds = 0; rounds < 200; ++rounds) {
     for (int i = 0; i < 200000; ++i) acc += (uint64_t)i * 3u;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
     int64_t ms = (now.tv_sec - t0.tv_sec) * 1000LL + (now.tv_nsec - t0.tv_nsec) / 1000000LL;
@@ -124,6 +124,65 @@ static void* sample_fresh_cpu(void* arg) {
 }
 
 static void* noop_thread(void* arg) { return arg; }
+
+static void* fork_from_reused_worker(void* arg) {
+  (void)arg;
+  uint64_t parent_tid = 0;
+  assert(pthread_threadid_np(NULL, &parent_tid) == 0 && parent_tid != 0);
+  int fds[2];
+  assert(pipe(fds) == 0);
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    close(fds[0]);
+    uint64_t child_tid = 0;
+    assert(pthread_threadid_np(NULL, &child_tid) == 0 && child_tid != 0);
+    assert(child_tid != parent_tid);
+    thread_identifier_info_data_t id_info;
+    mach_msg_type_number_t id_cnt = THREAD_IDENTIFIER_INFO_COUNT;
+    assert(thread_info(mach_thread_self(), THREAD_IDENTIFIER_INFO, (thread_info_t)&id_info,
+                       &id_cnt) == KERN_SUCCESS);
+    assert(id_info.thread_id == child_tid);
+
+    // Child's Linux CPU counters start fresh; verify baselines were cleared on fork so CPU
+    // usage advances well beyond the 1-tick floor.
+    burn_cpu(NULL);
+    struct CpuSample cs = {0, 0};
+    sample_fresh_cpu(&cs);
+    assert(cs.basic_us >= 15000ULL);
+    assert(cs.clock_us >= 15000ULL);
+
+    // Spawn two sequential threads in the child (so the second reuses the first's pooled host)
+    // and report the reused ID back to the parent to verify process-qualified uniqueness.
+    pthread_t ct1, ct2;
+    struct IdResult cr1 = {0, 0}, cr2 = {0, 0};
+    assert(pthread_create(&ct1, NULL, capture_id, &cr1) == 0);
+    assert(pthread_join(ct1, NULL) == 0);
+    assert(pthread_create(&ct2, NULL, capture_id, &cr2) == 0);
+    assert(pthread_join(ct2, NULL) == 0);
+    assert(cr1.tid != 0 && cr1.tid == cr1.info_tid && cr1.tid != child_tid);
+    assert(cr2.tid != 0 && cr2.tid == cr2.info_tid && cr2.tid != cr1.tid && cr2.tid != child_tid);
+    assert(write(fds[1], &cr2.tid, sizeof cr2.tid) == (ssize_t)sizeof cr2.tid);
+    close(fds[1]);
+    _exit(0);
+  }
+  close(fds[1]);
+  pthread_t pt1, pt2;
+  struct IdResult pr1 = {0, 0}, pr2 = {0, 0};
+  assert(pthread_create(&pt1, NULL, capture_id, &pr1) == 0);
+  assert(pthread_join(pt1, NULL) == 0);
+  assert(pthread_create(&pt2, NULL, capture_id, &pr2) == 0);
+  assert(pthread_join(pt2, NULL) == 0);
+  uint64_t child_worker_tid = 0;
+  assert(read(fds[0], &child_worker_tid, sizeof child_worker_tid) ==
+         (ssize_t)sizeof child_worker_tid);
+  close(fds[0]);
+  int st = 0;
+  assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  assert(child_worker_tid != pr1.tid && child_worker_tid != pr2.tid &&
+         child_worker_tid != parent_tid);
+  return NULL;
+}
 
 int main(void) {
   // 1. Thread-local cwd, I/O policy, and assumed credentials do not leak across reuse.
@@ -200,6 +259,16 @@ int main(void) {
   int st = 0;
   assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
   puts("ok fork with idle thread pool");
+
+  // 5b. Fork from a CPU-heavy reused pthread resets child ID and CPU baselines.
+  {
+    pthread_t heavy, forker;
+    assert(pthread_create(&heavy, NULL, burn_cpu, NULL) == 0);
+    assert(pthread_join(heavy, NULL) == 0);
+    assert(pthread_create(&forker, NULL, fork_from_reused_worker, NULL) == 0);
+    assert(pthread_join(forker, NULL) == 0);
+  }
+  puts("ok fork from reused pthread resets ID and CPU baselines");
 
   // 6. Concurrent thread_suspend racing with thread exit does not corrupt the next pooled thread.
   for (int i = 0; i < 32; ++i) {

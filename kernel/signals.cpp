@@ -727,7 +727,7 @@ int thread_suspend_port(uint32_t port) {
     if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
   }
   auto same_thread = [&] {
-    return __atomic_load_n(&th->thread_gen, __ATOMIC_ACQUIRE) == orig_gen && live_has(th);
+    return live_has(th) && __atomic_load_n(&th->thread_gen, __ATOMIC_ACQUIRE) == orig_gen;
   };
   for (int tries = 0; tries < 500; ++tries) {
     {
@@ -778,7 +778,7 @@ int thread_terminate_port(uint32_t port) {
   if (th == g_tls_th) return 0;  // ends as this call returns
   // Gone, or its block another thread's now: it has ended.
   auto ended = [&] {
-    return __atomic_load_n(&th->thread_gen, __ATOMIC_ACQUIRE) != orig_gen || !live_has(th) ||
+    return !live_has(th) || __atomic_load_n(&th->thread_gen, __ATOMIC_ACQUIRE) != orig_gen ||
            th->host_tid != tid || load(&th->stopped);
   };
   for (int tries = 0; tries < 500; ++tries) {
@@ -1086,6 +1086,8 @@ static void read_self_cpu_us(uint64_t* user_us, uint64_t* sys_us) {
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
   if (!out || !count) return 4;
   bool self = false;
+  ThreadHost* peer_th = nullptr;
+  uint64_t peer_gen = 0;
   int32_t host_tid = 0;
   uint64_t guest_tid = 0;
   uint64_t tsd = 0;
@@ -1103,6 +1105,9 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     RetiredHold h;
     ThreadHost* th = live_find(port);
     if (!th) return 4;  // KERN_INVALID_ARGUMENT
+    peer_gen = __atomic_load_n(&th->thread_gen, __ATOMIC_ACQUIRE);
+    if (!peer_gen) return 4;  // KERN_INVALID_ARGUMENT
+    peer_th = th;
     host_tid = th->host_tid;
     guest_tid = th->guest_tid ? th->guest_tid : static_cast<uint64_t>(host_tid);
     tsd = __atomic_load_n(&th->tsd, __ATOMIC_RELAXED);
@@ -1111,10 +1116,16 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     base_sys_us = th->base_sys_us;
   }
 
+  auto peer_still_same = [&] {
+    RetiredHold h;
+    return live_has(peer_th) &&
+           __atomic_load_n(&peer_th->thread_gen, __ATOMIC_ACQUIRE) == peer_gen;
+  };
+
   if (flavor == 4) {  // THREAD_IDENTIFIER_INFO (6 words)
     constexpr uint32_t kWords = 6;
     if (*count < kWords) return 4;
-    if (!self && thread_gone(host_tid)) return 4;
+    if (!self && (!peer_still_same() || thread_gone(host_tid))) return 4;
     const uint64_t dq_off = __atomic_load_n(&g_dispatchqueue_offset, __ATOMIC_RELAXED);
     const uint64_t dq = (tsd && dq_off && tsd <= UINT64_MAX - dq_off) ? (tsd + dq_off) : 0;
     uint64_t v[3] = {guest_tid, tsd, dq};
@@ -1124,7 +1135,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
   }
 
   if (flavor == 10) {  // THREAD_SCHED_TIMESHARE_INFO (mach/policy.h)
-    if (*count < 5 || (!self && thread_gone(host_tid))) return 4;
+    if (*count < 5 || (!self && (!peer_still_same() || thread_gone(host_tid)))) return 4;
     // Same default priorities as THREAD_EXTENDED_INFO: maximum, base, current.
     // The thread is not depressed and has no saved priority.
     const int32_t info[5] = {63, 31, 31, 0, -1};
@@ -1138,7 +1149,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     // XNU osfmk/kern/thread.c validates the output count and rejects RR/FIFO queries
     // on timeshare threads with KERN_INVALID_POLICY (28).
     const uint32_t pwords = flavor == 12 ? 4u : 5u;
-    if (*count < pwords || (!self && thread_gone(host_tid))) return 4;
+    if (*count < pwords || (!self && (!peer_still_same() || thread_gone(host_tid)))) return 4;
     return 28;  // KERN_INVALID_POLICY
   }
 
@@ -1158,6 +1169,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     ProcStat ps = read_proc_thread_stat(host_tid, &user_us, &sys_us, &st);
     if (ps == ProcStat::kGone) return 4;  // KERN_INVALID_ARGUMENT
     if (ps != ProcStat::kOk) return thread_gone(host_tid) ? 4 : 5;  // KERN_INVALID_ARGUMENT / KERN_FAILURE
+    if (!peer_still_same()) return 4;  // peer retired or reused during procfs read
   }
   user_us = user_us > base_user_us ? user_us - base_user_us : 0;
   sys_us = sys_us > base_sys_us ? sys_us - base_sys_us : 0;
@@ -1194,6 +1206,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
   memcpy(ext, times_ns, 16);
   memcpy(ext + 16, meta, 32);
   read_proc_thread_comm(host_tid, reinterpret_cast<char*>(ext + 48));
+  if (!self && !peer_still_same()) return 4;
   memcpy(out, ext, sizeof ext);
   *count = 28;
   return 0;
@@ -1316,10 +1329,10 @@ static void init_thread_host_fields(ThreadHost* th, uint64_t x18, uint64_t tpidr
                                     int32_t nice_delta, uint64_t base_user_us, uint64_t base_sys_us,
                                     uint64_t base_cpu_ticks, bool reused) {
   static std::atomic<uint64_t> g_next_thread_gen{1};
-  // Distinct monotonic Darwin thread IDs above Linux pid_max (4M) for reused pooled hosts so
-  // consecutive guest threads never share thread_selfid/THREAD_IDENTIFIER_INFO while fresh
-  // threads keep their host TID.
-  static std::atomic<uint64_t> g_next_guest_tid{uint64_t{1} << 24};
+  // Process-qualified monotonic Darwin thread IDs for reused pooled hosts: upper 32 bits carry
+  // the Linux PID (non-zero, distinct across concurrently live processes including fork children),
+  // lower 32 bits carry a per-process sequence. Fresh threads keep their Linux TID (upper 32 bits 0).
+  static std::atomic<uint32_t> g_next_guest_tid_seq{1};
   memset(th, 0, offsetof(ThreadHost, fast_q));
   th->fast_uc.uc_mcontext.fault_address = 0;
   th->magic = ThreadHost::kMagic;
@@ -1351,8 +1364,13 @@ static void init_thread_host_fields(ThreadHost* th, uint64_t x18, uint64_t tpidr
   th->cpu_register = cpu_topo::cpu_register(topo, cpu_topo::thread_cpu(topo, threads.fetch_add(1)));
   th->startup_lock = 0;
   th->unstarted = 0;
-  th->guest_tid = reused ? g_next_guest_tid.fetch_add(1, std::memory_order_relaxed)
-                         : static_cast<uint64_t>(tid);
+  if (reused) {
+    uint32_t seq = g_next_guest_tid_seq.fetch_add(1, std::memory_order_relaxed);
+    if (seq == 0) seq = g_next_guest_tid_seq.fetch_add(1, std::memory_order_relaxed);
+    th->guest_tid = (static_cast<uint64_t>(static_cast<uint32_t>(getpid())) << 32) | seq;
+  } else {
+    th->guest_tid = static_cast<uint64_t>(tid);
+  }
   th->base_user_us = base_user_us;
   th->base_sys_us = base_sys_us;
   th->base_cpu_ticks = base_cpu_ticks;
@@ -2677,6 +2695,12 @@ void guest_signals_on_fork(ThreadHost* th) {
   g_get_state_zero_seen.store(false, std::memory_order_relaxed);
   for (auto& slot : g_get_state_seen) slot.store(0, std::memory_order_relaxed);
   if (th) {
+    const int32_t child_tid = static_cast<int32_t>(gettid());
+    th->host_tid = child_tid;
+    th->guest_tid = static_cast<uint64_t>(child_tid);
+    th->base_user_us = 0;
+    th->base_sys_us = 0;
+    th->base_cpu_ticks = 0;
     th->pending_sigs = 0;
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;
@@ -2715,6 +2739,12 @@ void guest_signals_on_exec(ThreadHost* th) {
   __atomic_store_n(&g_need_reap_children, 0, __ATOMIC_RELAXED);
   memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
   if (th) {
+    const int32_t child_tid = static_cast<int32_t>(gettid());
+    th->host_tid = child_tid;
+    th->guest_tid = static_cast<uint64_t>(child_tid);
+    th->base_user_us = 0;
+    th->base_sys_us = 0;
+    th->base_cpu_ticks = 0;
     th->pending_sigs = 0;
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;
