@@ -315,34 +315,52 @@ uint32_t fnv1a_name(const char* s, size_t len) {
   return h;
 }
 
-const Entry* by_name(const char* n, size_t len) {
-  static const struct NameTable {
-    static constexpr uint32_t kSize = 512;
-    static constexpr uint32_t kMask = kSize - 1;
-    static_assert(kHwOptionalCount + kCount < kSize / 2, "NameTable load factor");
-    struct Slot {
-      const Entry* e = nullptr;
-      uint16_t len = 0;
-      bool check_visible = false;
-    };
-    Slot slots[kSize]{};
-    void insert(const Entry& e, bool check_visible) {
-      const size_t elen = strlen(e.name);
-      uint32_t idx = fnv1a_name(e.name, elen) & kMask;
-      while (slots[idx].e) idx = (idx + 1) & kMask;
-      slots[idx] = {&e, static_cast<uint16_t>(elen), check_visible};
-    }
-    NameTable() {
-      for (const auto& e : kHwOptionalEntries) insert(e, false);
-      for (const auto& e : kEntries) insert(e, true);
-    }
-  } kNameTable;
+struct SysctlNameTable {
+  static constexpr uint32_t kSize = 512;
+  static constexpr uint32_t kMask = kSize - 1;
+  static_assert(kHwOptionalCount + kCount < kSize / 2, "SysctlNameTable load factor");
+  struct Slot {
+    const Entry* e = nullptr;
+    uint16_t len = 0;
+    bool check_visible = false;
+  };
+  Slot slots[kSize]{};
+  void insert(const Entry& e, bool check_visible) {
+    const size_t elen = strlen(e.name);
+    uint32_t idx = fnv1a_name(e.name, elen) & kMask;
+    while (slots[idx].e) idx = (idx + 1) & kMask;
+    slots[idx] = {&e, static_cast<uint16_t>(elen), check_visible};
+  }
+  SysctlNameTable() {
+    for (const auto& e : kHwOptionalEntries) insert(e, false);
+    for (const auto& e : kEntries) insert(e, true);
+  }
+};
 
-  uint32_t idx = fnv1a_name(n, len) & NameTable::kMask;
-  while (const Entry* e = kNameTable.slots[idx].e) {
-    if (kNameTable.slots[idx].len == len && memcmp(e->name, n, len) == 0)
-      return (!kNameTable.slots[idx].check_visible || entry_visible(*e)) ? e : nullptr;
-    idx = (idx + 1) & NameTable::kMask;
+const SysctlNameTable& sysctl_name_table() {
+  static const SysctlNameTable kNameTable;
+  return kNameTable;
+}
+
+const Entry* by_hw_optional_name(const char* n, size_t len) {
+  const auto& tbl = sysctl_name_table();
+  uint32_t idx = fnv1a_name(n, len) & SysctlNameTable::kMask;
+  while (const Entry* e = tbl.slots[idx].e) {
+    if (tbl.slots[idx].len == len && memcmp(e->name, n, len) == 0) {
+      return (e >= kHwOptionalEntries && e < kHwOptionalEntries + kHwOptionalCount) ? e : nullptr;
+    }
+    idx = (idx + 1) & SysctlNameTable::kMask;
+  }
+  return nullptr;
+}
+
+const Entry* by_name(const char* n, size_t len) {
+  const auto& tbl = sysctl_name_table();
+  uint32_t idx = fnv1a_name(n, len) & SysctlNameTable::kMask;
+  while (const Entry* e = tbl.slots[idx].e) {
+    if (tbl.slots[idx].len == len && memcmp(e->name, n, len) == 0)
+      return (!tbl.slots[idx].check_visible || entry_visible(*e)) ? e : nullptr;
+    idx = (idx + 1) & SysctlNameTable::kMask;
   }
   return nullptr;
 }
@@ -884,7 +902,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
         dv = &g_dyn[g_ndyn++];
         memcpy(dv->name, nm, nl);
         dv->name[nl] = 0;
-        dv->name_len = static_cast<uint16_t>(nl);
+        dv->name_len = static_cast<uint16_t>(strlen(dv->name));
       }
       if (dv) {
         int oid = kDynBase + static_cast<int>(dv - g_dyn);
@@ -983,7 +1001,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
         dv = &g_dyn[g_ndyn++];
         memcpy(dv->name, nm, nlen);
         dv->name[nlen] = 0;
-        dv->name_len = static_cast<uint16_t>(nlen);
+        dv->name_len = static_cast<uint16_t>(strlen(dv->name));
       }
       if (dv) {
         memcpy(dv->val, tmp, dlen);
