@@ -23,33 +23,37 @@ class RegionNotes {
   void add(uint64_t lo, uint64_t hi) {
     if (hi <= lo) return;
     Guard g(lock_);
-    drop(lo, hi);
+    uint64_t mask = drop_locked(lo, hi);
     notes_[next_] = {lo, hi};
-    next_ = (next_ + 1) % kNotes;
-    used_.store(true, std::memory_order_release);
+    mask |= 1ull << next_;
+    next_ = (next_ + 1) & (kNotes - 1);
+    active_.store(mask, std::memory_order_release);
   }
   // The memory of [lo, hi) goes, or becomes something else.
   void forget(uint64_t lo, uint64_t hi) {
-    if (!used_.load(std::memory_order_acquire)) return;
+    if (hi <= lo || active_.load(std::memory_order_acquire) == 0) return;
     Guard g(lock_);
-    drop(lo, hi);
+    uint64_t mask = drop_locked(lo, hi);
+    active_.store(mask, std::memory_order_release);
   }
   bool find(uint64_t at, uint64_t* lo, uint64_t* hi) {
-    if (!used_.load(std::memory_order_acquire)) return false;
+    if (active_.load(std::memory_order_acquire) == 0) return false;
     Guard g(lock_);
-    for (const Note& n : notes_)
+    for (uint64_t m = active_.load(std::memory_order_relaxed); m; m &= m - 1) {
+      const Note& n = notes_[__builtin_ctzll(m)];
       if (at >= n.lo && at < n.hi) {
         *lo = n.lo, *hi = n.hi;
         return true;
       }
+    }
     return false;
   }
   // [*lo, *hi) holds `at`, which no note covers: without the notes on either side of it.
   void clip(uint64_t at, uint64_t* lo, uint64_t* hi) {
-    if (!used_.load(std::memory_order_acquire)) return;
+    if (active_.load(std::memory_order_acquire) == 0) return;
     Guard g(lock_);
-    for (const Note& n : notes_) {
-      if (n.lo == n.hi) continue;
+    for (uint64_t m = active_.load(std::memory_order_relaxed); m; m &= m - 1) {
+      const Note& n = notes_[__builtin_ctzll(m)];
       if (n.hi <= at && n.hi > *lo) *lo = n.hi;
       if (n.lo > at && n.lo < *hi) *hi = n.lo;
     }
@@ -58,9 +62,10 @@ class RegionNotes {
   void reset(bool keep) {
     lock_.clear(std::memory_order_relaxed);
     if (keep) return;
-    for (Note& n : notes_) n = {};
+    for (uint64_t m = active_.load(std::memory_order_relaxed); m; m &= m - 1)
+      notes_[__builtin_ctzll(m)] = {};
     next_ = 0;
-    used_.store(false, std::memory_order_relaxed);
+    active_.store(0, std::memory_order_relaxed);
   }
 
  private:
@@ -72,14 +77,22 @@ class RegionNotes {
     ~Guard() { l_.clear(std::memory_order_release); }
     std::atomic_flag& l_;
   };
-  void drop(uint64_t lo, uint64_t hi) {
-    for (Note& n : notes_)
-      if (n.lo < hi && n.hi > lo) n = {};
+  uint64_t drop_locked(uint64_t lo, uint64_t hi) {
+    uint64_t mask = active_.load(std::memory_order_relaxed);
+    for (uint64_t m = mask; m; m &= m - 1) {
+      const int i = __builtin_ctzll(m);
+      if (notes_[i].lo < hi && notes_[i].hi > lo) {
+        notes_[i] = {};
+        mask &= ~(1ull << i);
+      }
+    }
+    return mask;
   }
   static constexpr int kNotes = 64;
+  static_assert(kNotes == 64);
   Note notes_[kNotes] = {};
   int next_ = 0;
-  std::atomic<bool> used_{false};
+  std::atomic<uint64_t> active_{0};
   std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
 };
 

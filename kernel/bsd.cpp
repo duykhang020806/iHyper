@@ -1273,7 +1273,7 @@ Sys do_mmap(const uint64_t* a) {
   // mprotect(PROT_NONE) guard pages merge their anon_vma into reserve_all()'s giant
   // PROT_NONE|MAP_NORESERVE VMA, which slows down fork().
   if ((flags & d::MAP_NORESERVE_) || (anon && !shared && len >= (256ull << 20))) lflags |= MAP_NORESERVE;
-  memobj::on_unmap(addr, len);
+  if ((flags & d::MAP_FIXED_) || memobj::overlaps_remote(addr, len)) memobj::on_unmap(addr, len);
   // Code dyld maps from a file (an app's own frameworks and dylibs: everything not in the shared
   // cache or the executable, which the loader rewrites) gets the loader's rewrite too: its inline
   // TSD accesses (`mrs xN, tpidrro_el0`) read the guest thread pointer from x18, as the host's
@@ -1319,6 +1319,7 @@ Sys do_mmap(const uint64_t* a) {
         if (!(flags & d::MAP_FIXED_)) {
           vm::release(addr, len);
         } else {
+          if (code) isa_compat::forget(addr, len);
           (void)mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
           vm::mark(addr, len, false);

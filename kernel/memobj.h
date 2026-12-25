@@ -120,6 +120,12 @@ bool region_from_maps_fd(int fd, uint64_t at, Region* out);
 void coalesce_subpage_tails(std::vector<Region>& regs);
 
 // Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
+inline constexpr uint64_t kRemoteLo = 0x410000000ull;  // inside unused [kDefaultRangeEnd, kHeapRangeLo) gap
+inline constexpr uint64_t kRemoteHi = 0x4f0000000ull;
+inline bool overlaps_remote(uint64_t addr, uint64_t len) {
+  return len > 0 && addr < kRemoteHi && addr + len > kRemoteLo;
+}
+
 void on_unmap(uint64_t addr, uint64_t len);
 // [addr, addr + len) is private anonymous memory ikernel has just made for the guest, readable and
 // writable (region_notes.h).
@@ -151,9 +157,8 @@ inline MapsChange* claim_maps_change(uint64_t g) {
   MapsChange& c = g_maps_changes[g % kMapsChanges];
   uint64_t cur = c.gen.load(std::memory_order_relaxed);
   if (cur == kMapsChangeBusy ||
-      !c.gen.compare_exchange_strong(cur, kMapsChangeBusy, std::memory_order_acquire, std::memory_order_relaxed))
+      !c.gen.compare_exchange_strong(cur, kMapsChangeBusy, std::memory_order_acq_rel, std::memory_order_relaxed))
     return nullptr;
-  std::atomic_thread_fence(std::memory_order_release);
   return &c;
 }
 inline void publish_maps_change(MapsChange* c, uint64_t g, uint64_t lo, uint64_t hi) {

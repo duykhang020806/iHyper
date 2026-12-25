@@ -67,8 +67,6 @@ constexpr int32_t kDeadCollectStep = 64;
 constexpr int64_t kDeadBytesCollectStep = 32ll << 20;
 constexpr uint64_t kSizeSeqStep = uint64_t{1} << 32;
 constexpr int kRemoteMaps = 512;
-constexpr uint64_t kRemoteLo = 0x410000000ull;  // inside unused [kDefaultRangeEnd, kHeapRangeLo) gap
-constexpr uint64_t kRemoteHi = 0x4f0000000ull;
 constexpr uint64_t kCowMinSize = 64 * 1024;  // minimum size for zero-copy CoW snapshots
 constexpr uint64_t kHostPage = 4096;
 
@@ -264,9 +262,11 @@ bool insert_slot_locked(const LocalMap& m) {
 // Removes or splits any LocalMap overlapping [lo, hi). If splitting a cow_ro entry cannot
 // allocate a slot for the surviving right tail, unprotects that tail so no writable page
 // is ever left write-protected without a LocalMap entry.
-void remove_overlap_locked(uint64_t lo, uint64_t hi) {
-  g_regions.forget(lo, hi);  // (what comes there instead is mapped over it directly)
-  g_fresh.forget(lo, hi);
+void remove_overlap_locked(uint64_t lo, uint64_t hi, bool forget_notes = true) {
+  if (forget_notes) {
+    g_regions.forget(lo, hi);  // (what comes there instead is mapped over it directly)
+    g_fresh.forget(lo, hi);
+  }
   if (hi <= lo || g_local_used == 0) return;
   for (int i = g_local_used - 1; i >= 0; --i) {
     if (i >= g_local_used) continue;
@@ -1942,11 +1942,11 @@ void note_fresh(uint64_t addr, uint64_t len) { g_fresh.add(addr, addr + vm::roun
 
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
-  bump_maps_gen(addr, addr + len);
   g_regions.forget(addr, addr + len);
   g_fresh.forget(addr, addr + len);
   isa_compat::forget(addr, len);
   uint64_t u0 = addr, u1 = addr + len;
+  bool touched_remote = false;
   if (g && u0 < kRemoteHi && u1 > kRemoteLo) {
     int self_task = ipc::current_task();
     int waited_slot = -1;
@@ -1979,6 +1979,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
         rm.state.store(1, std::memory_order_release);
         continue;
       }
+      touched_remote = true;
       int32_t eid = rm.entry_id;
       uint64_t offset = rm.offset;
       int32_t prot = rm.prot;
@@ -2013,9 +2014,13 @@ void on_unmap(uint64_t addr, uint64_t len) {
     }
   }
   invalidate_completed_mapping(u0, u1);
-  if (g_local_count.load(std::memory_order_relaxed) == 0) return;
+  if (g_local_count.load(std::memory_order_acquire) == 0) {
+    if (touched_remote) bump_maps_gen(u0, u1);
+    return;
+  }
+  bump_maps_gen(u0, u1);
   LocalGuard lg;
-  remove_overlap_locked(u0, u1);
+  remove_overlap_locked(u0, u1, /*forget_notes=*/false);
 }
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
@@ -2033,7 +2038,7 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   LocalGuard lg;
   if ((new_prot & PROT_WRITE) || !(new_prot & PROT_READ)) {
     // Becoming writable (may be dirtied without faulting) or unreadable: drop CoW/shared tracking.
-    remove_overlap_locked(lo, hi);
+    remove_overlap_locked(lo, hi, /*forget_notes=*/false);
     return;
   }
   // Remaining read-only (PROT_READ or PROT_READ|PROT_EXEC): keep cow_ro clean, update orig_prot.

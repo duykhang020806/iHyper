@@ -159,8 +159,8 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
     if (end & 63) apply(w_end, (1ull << (end & 63)) - 1);
   }
   if (delta) {
-    if (v) g_used_pages.fetch_add(delta, std::memory_order_relaxed);
-    else g_used_pages.fetch_sub(delta, std::memory_order_relaxed);
+    const uint64_t cur = g_used_pages.load(std::memory_order_relaxed);
+    g_used_pages.store(v ? cur + delta : cur - delta, std::memory_order_relaxed);
   }
 }
 
@@ -546,7 +546,7 @@ static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t 
     }
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);
-  memobj::on_unmap(addr, len);
+  if (!(flags & 1) || memobj::overlaps_remote(addr, len)) memobj::on_unmap(addr, len);
   int lflags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
   if (len >= (256ull << 20)) lflags |= MAP_NORESERVE;
   void* at = reinterpret_cast<void*>(addr);
