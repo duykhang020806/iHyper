@@ -182,14 +182,15 @@ type otaOptions struct {
 
 type otaWriter struct {
 	otaOptions
-	dest  string
-	dirs  []dirMode
-	sem   chan struct{}
-	wg    sync.WaitGroup
-	fail  atomic.Pointer[error]
-	files atomic.Int64
-	bytes atomic.Int64
-	buf   [1 << 20]byte
+	dest         string
+	dirs         []dirMode
+	verifiedDirs map[string]struct{}
+	sem          chan struct{}
+	wg           sync.WaitGroup
+	fail         atomic.Pointer[error]
+	files        atomic.Int64
+	bytes        atomic.Int64
+	buf          [1 << 20]byte
 }
 
 func (w *otaWriter) payload(r io.Reader) error {
@@ -228,21 +229,62 @@ func safeRel(p string) (string, error) {
 	return clean, nil
 }
 
-func rejectSymlinkParents(root, rel string) error {
-	cur := root
-	parts := strings.Split(rel, "/")
-	for i := 0; i < len(parts)-1; i++ {
-		cur = filepath.Join(cur, parts[i])
-		fi, err := os.Lstat(cur)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
+func (w *otaWriter) noteVerifiedDir(rel string) {
+	if w.verifiedDirs == nil {
+		w.verifiedDirs = map[string]struct{}{}
+	}
+	w.verifiedDirs[rel] = struct{}{}
+}
+
+func (w *otaWriter) invalidateVerifiedDir(rel string) {
+	if len(w.verifiedDirs) == 0 {
+		return
+	}
+	delete(w.verifiedDirs, rel)
+	prefix := rel + "/"
+	for k := range w.verifiedDirs {
+		if strings.HasPrefix(k, prefix) {
+			delete(w.verifiedDirs, k)
+		}
+	}
+}
+
+func (w *otaWriter) rejectSymlinkParents(rel string) error {
+	slash := strings.LastIndexByte(rel, '/')
+	if slash < 0 {
+		return nil
+	}
+	if _, ok := w.verifiedDirs[rel[:slash]]; ok {
+		return nil
+	}
+	cur := w.dest
+	for i := 0; i < slash; {
+		next := strings.IndexByte(rel[i:slash], '/')
+		var end int
+		if next < 0 {
+			end = slash
+		} else {
+			end = i + next
+		}
+		prefix := rel[:end]
+		part := rel[i:end]
+		cur = filepath.Join(cur, part)
+		if _, ok := w.verifiedDirs[prefix]; !ok {
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				if os.IsNotExist(err) {
+					return nil
+				}
+				return err
 			}
-			return err
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%s: symlink parent %q", rel, part)
+			}
+			if fi.IsDir() {
+				w.noteVerifiedDir(prefix)
+			}
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%s: symlink parent %q", rel, parts[i])
-		}
+		i = end + 1
 	}
 	return nil
 }
@@ -254,10 +296,14 @@ func entryMode(e *aaEntry, def uint32) fs.FileMode {
 		m = e.mode
 	}
 	mode := fs.FileMode(m & 0o777)
-	for bit, special := range map[uint32]fs.FileMode{0o4000: fs.ModeSetuid, 0o2000: fs.ModeSetgid, 0o1000: fs.ModeSticky} {
-		if m&bit != 0 {
-			mode |= special
-		}
+	if m&0o4000 != 0 {
+		mode |= fs.ModeSetuid
+	}
+	if m&0o2000 != 0 {
+		mode |= fs.ModeSetgid
+	}
+	if m&0o1000 != 0 {
+		mode |= fs.ModeSticky
 	}
 	return mode
 }
@@ -270,7 +316,7 @@ func (w *otaWriter) entry(a *aaReader, e *aaEntry) error {
 	if rel == "" || (w.skip != nil && w.skip(rel)) {
 		return nil
 	}
-	if err := rejectSymlinkParents(w.dest, rel); err != nil {
+	if err := w.rejectSymlinkParents(rel); err != nil {
 		return err
 	}
 	p := filepath.Join(w.dest, rel)
@@ -288,10 +334,12 @@ func (w *otaWriter) entry(a *aaReader, e *aaEntry) error {
 				return err
 			}
 		}
+		w.noteVerifiedDir(rel)
 		if err != nil || mode&extractMask != 0 {
 			w.dirs = append(w.dirs, dirMode{path: p, mode: mode})
 		}
 	case 'L':
+		w.invalidateVerifiedDir(rel)
 		unlink(p)
 		return os.Symlink(e.link, p)
 	case 'F':
@@ -303,7 +351,8 @@ func (w *otaWriter) entry(a *aaReader, e *aaEntry) error {
 		if n := e.size("DAT"); n > 0 {
 			r, _, err := a.Blob("DAT")
 			if err == nil {
-				_, err = io.CopyBuffer(out, r, w.buf[:])
+				// Hide os.File.ReadFrom so io.CopyBuffer uses w.buf instead of a fresh 32 KiB buffer.
+				_, err = io.CopyBuffer(struct{ io.Writer }{out}, r, w.buf[:])
 			}
 			if err != nil {
 				out.Close()
@@ -394,10 +443,10 @@ func (w *otaWriter) links(list []byte) error {
 			if from == "" || rel == from || (w.skip != nil && (w.skip(rel) || w.skip(from))) {
 				continue
 			}
-			if err := rejectSymlinkParents(w.dest, from); err != nil {
+			if err := w.rejectSymlinkParents(from); err != nil {
 				return fmt.Errorf("links.txt: %w", err)
 			}
-			if err := rejectSymlinkParents(w.dest, rel); err != nil {
+			if err := w.rejectSymlinkParents(rel); err != nil {
 				return fmt.Errorf("links.txt: %w", err)
 			}
 			if err := otaLink(filepath.Join(w.dest, from), filepath.Join(w.dest, rel)); err != nil {

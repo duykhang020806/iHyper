@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,5 +139,59 @@ func TestOTAExtractRejectsOversizedLinksTxt(t *testing.T) {
 	err := extractOTA(im, "", "", dest, otaOptions{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "links.txt exceeds") {
 		t.Fatalf("expected oversized links.txt error, got %v", err)
+	}
+}
+
+func TestOTAEntryModeSpecialBits(t *testing.T) {
+	got := entryMode(&aaEntry{hasMode: true, mode: 0o7755}, 0o644)
+	want := fs.FileMode(0o755) | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+	if got != want {
+		t.Fatalf("entryMode(07755) = %v, want %v", got, want)
+	}
+	if def := entryMode(&aaEntry{}, 0o640); def != 0o640 {
+		t.Fatalf("entryMode(default) = %v, want 0640", def)
+	}
+}
+
+func TestOTASymlinkParentCacheAndInvalidation(t *testing.T) {
+	dest := t.TempDir()
+	outside := t.TempDir()
+	w := &otaWriter{dest: dest, sem: make(chan struct{}, 1)}
+
+	// Create nested dirs "a/b" and verify both prefixes are cached.
+	if err := w.entry(nil, &aaEntry{typ: 'D', path: "a", hasMode: true, mode: 0o755}); err != nil {
+		t.Fatalf("mkdir a: %v", err)
+	}
+	if err := w.entry(nil, &aaEntry{typ: 'D', path: "a/b", hasMode: true, mode: 0o755}); err != nil {
+		t.Fatalf("mkdir a/b: %v", err)
+	}
+	if err := w.entry(nil, &aaEntry{typ: 'F', path: "a/b/ok.txt"}); err != nil {
+		t.Fatalf("create a/b/ok.txt: %v", err)
+	}
+	if _, ok := w.verifiedDirs["a"]; !ok {
+		t.Fatal("expected directory \"a\" to be cached in verifiedDirs")
+	}
+	if _, ok := w.verifiedDirs["a/b"]; !ok {
+		t.Fatal("expected directory \"a/b\" to be cached in verifiedDirs")
+	}
+
+	// A symlink entry targeting a previously cached prefix evicts it and any descendants.
+	w.invalidateVerifiedDir("a")
+	if len(w.verifiedDirs) != 0 {
+		t.Fatalf("expected verifiedDirs to be empty after invalidating \"a\", got %v", w.verifiedDirs)
+	}
+
+	// Symlink parent must be rejected both for entry() and links().
+	if err := w.entry(nil, &aaEntry{typ: 'L', path: "linkdir", link: outside}); err != nil {
+		t.Fatalf("symlink linkdir -> outside: %v", err)
+	}
+	if err := w.entry(nil, &aaEntry{typ: 'F', path: "linkdir/escape.txt"}); err == nil || !strings.Contains(err.Error(), "symlink parent") {
+		t.Fatalf("expected symlink parent error for linkdir/escape.txt, got %v", err)
+	}
+	if err := w.links([]byte("=a/b/ok.txt\n+linkdir/escape.txt\n")); err == nil || !strings.Contains(err.Error(), "symlink parent") {
+		t.Fatalf("expected symlink parent error from links(), got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "escape.txt")); err == nil {
+		t.Fatal("file escaped through symlink parent")
 	}
 }
