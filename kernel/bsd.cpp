@@ -4037,7 +4037,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_getgid: return Sys::ok(proc::cred().rgid);
     case B_getegid: return Sys::ok(proc::cred().egid);
     case B_issetugid: return Sys::ok(proc::cred().sugid ? 1 : 0);
-    case B_thread_selfid: return Sys::ok(static_cast<uint64_t>(gettid()));
+    case B_thread_selfid: {
+      ThreadHost* th = self_thread();
+      return Sys::ok(th && th->guest_tid ? th->guest_tid : static_cast<uint64_t>(gettid()));
+    }
     case B_getentropy: {
       // getentropy(2) gives at most 256 bytes a call: more is EINVAL, before the buffer is
       // looked at. The bytes go through copy_out, so a buffer that is not the guest's is

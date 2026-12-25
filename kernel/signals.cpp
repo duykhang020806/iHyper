@@ -704,37 +704,59 @@ void wait_task_hold() {
 }
 
 int thread_suspend_port(uint32_t port) {
-  ThreadHost* th = live_find(port);
-  if (!th) {
-    logf("ikernel: thread_suspend: no thread of port %#x", port);
-    return 4;  // KERN_INVALID_ARGUMENT
-  }
-  if (th == g_tls_th) {
-    // Match XNU: a thread may suspend itself (e.g. HIServices HIExceptions.m);
-    // call_leave() parks it on syscall return until resumed or terminated.
-    __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
-    return 0;
-  }
-  if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
-  for (int tries = 0; tries < 500; ++tries) {
-    if (load(&th->stopped)) return 0;
-    int32_t in = 1;
-    if (__atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
-        in == 2)
+  ThreadHost* th = nullptr;
+  int32_t tid = 0;
+  uint64_t orig_gen = 0;
+  {
+    const uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+    RetiredHold h;
+    th = key ? live_find_key(key) : live_find(port);
+    if (!th) {
+      logf("ikernel: thread_suspend: no thread of port %#x", port);
+      return 4;  // KERN_INVALID_ARGUMENT
+    }
+    if (th == g_tls_th) {
+      // Match XNU: a thread may suspend itself (e.g. HIServices HIExceptions.m);
+      // call_leave() parks it on syscall return until resumed or terminated.
+      __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
       return 0;
-    if (syscall(SYS_tgkill, getpid(), th->host_tid, kSuspendSignal) != 0 && errno == ESRCH) return 0;
+    }
+    orig_gen = __atomic_load_n(&th->thread_gen, __ATOMIC_ACQUIRE);
+    if (!orig_gen) return 4;
+    tid = th->host_tid;
+    if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
+  }
+  auto same_thread = [&] {
+    return __atomic_load_n(&th->thread_gen, __ATOMIC_ACQUIRE) == orig_gen && live_has(th);
+  };
+  for (int tries = 0; tries < 500; ++tries) {
+    {
+      RetiredHold h;
+      if (!same_thread()) return 0;
+      if (load(&th->stopped)) return 0;
+      int32_t in = 1;
+      if (__atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
+          in == 2)
+        return 0;
+      if (syscall(SYS_tgkill, getpid(), tid, kSuspendSignal) != 0 && errno == ESRCH) return 0;
+    }
     struct timespec ts = {0, 2 * 1000 * 1000};
     futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
   }
-  logf("ikernel: thread_suspend: thread %d did not stop in a second", th->host_tid);
-  __atomic_fetch_sub(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
-  futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+  {
+    RetiredHold h;
+    if (!same_thread()) return 0;
+    logf("ikernel: thread_suspend: thread %d did not stop in a second", tid);
+    __atomic_fetch_sub(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+    futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+  }
   return 5;  // KERN_FAILURE
 }
 
 int thread_terminate_port(uint32_t port) {
   ThreadHost* th;
   int32_t tid;
+  uint64_t orig_gen = 0;
   {
     // Held while the block is looked at: a thread that ends meanwhile keeps its block (no new
     // thread takes it over), so the request is the thread's that the port names.
@@ -743,6 +765,8 @@ int thread_terminate_port(uint32_t port) {
     th = key ? live_find_key(key) : nullptr;
     if (!th) return 4;             // KERN_INVALID_ARGUMENT
     if (th->pthread_made) return 53;  // KERN_DENIED: XNU ends no pthread's thread (workqueue's included)
+    orig_gen = __atomic_load_n(&th->thread_gen, __ATOMIC_ACQUIRE);
+    if (!orig_gen) return 4;
     int32_t none = 0;
     if (!__atomic_compare_exchange_n(&th->terminating, &none, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
       return 37;  // KERN_TERMINATED
@@ -753,7 +777,10 @@ int thread_terminate_port(uint32_t port) {
   }
   if (th == g_tls_th) return 0;  // ends as this call returns
   // Gone, or its block another thread's now: it has ended.
-  auto ended = [&] { return !live_has(th) || th->host_tid != tid || load(&th->stopped); };
+  auto ended = [&] {
+    return __atomic_load_n(&th->thread_gen, __ATOMIC_ACQUIRE) != orig_gen || !live_has(th) ||
+           th->host_tid != tid || load(&th->stopped);
+  };
   for (int tries = 0; tries < 500; ++tries) {
     {
       RetiredHold h;
@@ -1035,18 +1062,54 @@ void set_dispatchqueue_offset(uint64_t off) {
   __atomic_store_n(&g_dispatchqueue_offset, off, __ATOMIC_RELAXED);
 }
 
+static void read_self_cpu_us(uint64_t* user_us, uint64_t* sys_us) {
+  *user_us = 0;
+  *sys_us = 0;
+  struct rusage ru{};
+  if (getrusage(RUSAGE_THREAD, &ru) == 0) {
+    auto tv_to_us = [](const struct timeval& tv) -> uint64_t {
+      if (tv.tv_sec < 0) return 0;
+      uint64_t u = tv.tv_usec > 0 ? static_cast<uint64_t>(tv.tv_usec) : 0;
+      return static_cast<uint64_t>(tv.tv_sec) * 1000000ull + u;
+    };
+    *user_us = tv_to_us(ru.ru_utime);
+    *sys_us = tv_to_us(ru.ru_stime);
+    return;
+  }
+  struct timespec ts{};
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 && ts.tv_sec >= 0) {
+    uint64_t ns = ts.tv_nsec > 0 ? static_cast<uint64_t>(ts.tv_nsec) : 0;
+    *user_us = static_cast<uint64_t>(ts.tv_sec) * 1000000ull + ns / 1000ull;
+  }
+}
+
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
   if (!out || !count) return 4;
-  ThreadHost* th = (port && g_tls_th &&
-                    __atomic_load_n(&g_tls_th->thread_port, __ATOMIC_ACQUIRE) == port)
-                       ? g_tls_th
-                       : live_find(port);
-  if (!th) return 4;  // KERN_INVALID_ARGUMENT
-
-  const bool self = (th == g_tls_th);
-  const int32_t host_tid = th->host_tid;
-  const uint64_t tsd = __atomic_load_n(&th->tsd, __ATOMIC_RELAXED);
-  const int32_t susp = load(&th->suspend_count);
+  bool self = false;
+  int32_t host_tid = 0;
+  uint64_t guest_tid = 0;
+  uint64_t tsd = 0;
+  int32_t susp = 0;
+  uint64_t base_user_us = 0, base_sys_us = 0;
+  if (port && g_tls_th && __atomic_load_n(&g_tls_th->thread_port, __ATOMIC_ACQUIRE) == port) {
+    self = true;
+    host_tid = g_tls_th->host_tid;
+    guest_tid = g_tls_th->guest_tid ? g_tls_th->guest_tid : static_cast<uint64_t>(host_tid);
+    tsd = __atomic_load_n(&g_tls_th->tsd, __ATOMIC_RELAXED);
+    susp = load(&g_tls_th->suspend_count);
+    base_user_us = g_tls_th->base_user_us;
+    base_sys_us = g_tls_th->base_sys_us;
+  } else {
+    RetiredHold h;
+    ThreadHost* th = live_find(port);
+    if (!th) return 4;  // KERN_INVALID_ARGUMENT
+    host_tid = th->host_tid;
+    guest_tid = th->guest_tid ? th->guest_tid : static_cast<uint64_t>(host_tid);
+    tsd = __atomic_load_n(&th->tsd, __ATOMIC_RELAXED);
+    susp = load(&th->suspend_count);
+    base_user_us = th->base_user_us;
+    base_sys_us = th->base_sys_us;
+  }
 
   if (flavor == 4) {  // THREAD_IDENTIFIER_INFO (6 words)
     constexpr uint32_t kWords = 6;
@@ -1054,7 +1117,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     if (!self && thread_gone(host_tid)) return 4;
     const uint64_t dq_off = __atomic_load_n(&g_dispatchqueue_offset, __ATOMIC_RELAXED);
     const uint64_t dq = (tsd && dq_off && tsd <= UINT64_MAX - dq_off) ? (tsd + dq_off) : 0;
-    uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, dq};
+    uint64_t v[3] = {guest_tid, tsd, dq};
     memcpy(out, v, sizeof v);
     // XNU's THREAD_IDENTIFIER_INFO does not overwrite *thread_info_outCnt on return.
     return 0;
@@ -1090,27 +1153,14 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
   uint64_t user_us = 0, sys_us = 0;
   char st = 'R';
   if (self) {
-    struct rusage ru{};
-    if (getrusage(RUSAGE_THREAD, &ru) == 0) {
-      auto tv_to_us = [](const struct timeval& tv) -> uint64_t {
-        if (tv.tv_sec < 0) return 0;
-        uint64_t u = tv.tv_usec > 0 ? static_cast<uint64_t>(tv.tv_usec) : 0;
-        return static_cast<uint64_t>(tv.tv_sec) * 1000000ull + u;
-      };
-      user_us = tv_to_us(ru.ru_utime);
-      sys_us = tv_to_us(ru.ru_stime);
-    } else {
-      struct timespec ts{};
-      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 && ts.tv_sec >= 0) {
-        uint64_t ns = ts.tv_nsec > 0 ? static_cast<uint64_t>(ts.tv_nsec) : 0;
-        user_us = static_cast<uint64_t>(ts.tv_sec) * 1000000ull + ns / 1000ull;
-      }
-    }
+    read_self_cpu_us(&user_us, &sys_us);
   } else {
     ProcStat ps = read_proc_thread_stat(host_tid, &user_us, &sys_us, &st);
     if (ps == ProcStat::kGone) return 4;  // KERN_INVALID_ARGUMENT
     if (ps != ProcStat::kOk) return thread_gone(host_tid) ? 4 : 5;  // KERN_INVALID_ARGUMENT / KERN_FAILURE
   }
+  user_us = user_us > base_user_us ? user_us - base_user_us : 0;
+  sys_us = sys_us > base_sys_us ? sys_us - base_sys_us : 0;
 
   int32_t run_state = 1;  // TH_STATE_RUNNING
   if (susp > 0 || st == 'T' || st == 't') run_state = 2;       // TH_STATE_STOPPED
@@ -1170,22 +1220,45 @@ void thread_retire() {
   g_tls_th = nullptr;
   dump_signal_mask(SIG_BLOCK);
   RetiredHold h;
+  __atomic_store_n(&th->thread_gen, 0, __ATOMIC_RELEASE);
   live_remove(th);
+  futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
   retire_block_locked(th, static_cast<int32_t>(gettid()));
 }
 
-void thread_park_prepare(ThreadHost* th) {
+bool thread_park_prepare(ThreadHost* th) {
   g_tls_th = nullptr;
   pthread_sigmask(SIG_BLOCK, &blocked_guest_signals(), nullptr);
+  bool has_pending = false;
+  sigset_t pending{};
+  if (sigpending(&pending) == 0) {
+    static const sigset_t kEmpty = [] {
+      sigset_t s{};
+      sigemptyset(&s);
+      return s;
+    }();
+    if (memcmp(&pending, &kEmpty, sizeof pending) != 0) {
+      for (int dsig : kDeliverableDarwinSigs) {
+        int lsig = proc::darwin_signal_to_linux(dsig);
+        if (lsig > 0 && sigismember(&pending, lsig) == 1) {
+          has_pending = true;
+          break;
+        }
+      }
+    }
+  }
   {
     RetiredHold h;
+    __atomic_store_n(&th->thread_gen, 0, __ATOMIC_RELEASE);
     live_remove(th);
+    futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
   }
   th->in_call = nullptr;
   __atomic_store_n(&th->call_state, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&th->thread_port, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&th->thread_port_key, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&th->terminating, 0, __ATOMIC_RELEASE);
+  return !has_pending;
 }
 
 void thread_retire_parked(ThreadHost* th) {
@@ -1240,7 +1313,12 @@ uint32_t live_threads(LiveThread* out, uint32_t max) {
 }
 
 static void init_thread_host_fields(ThreadHost* th, uint64_t x18, uint64_t tpidr, int32_t tid,
-                                    int32_t nice_delta) {
+                                    int32_t nice_delta, uint64_t base_user_us, uint64_t base_sys_us,
+                                    uint64_t base_cpu_ticks) {
+  static std::atomic<uint64_t> g_next_thread_gen{1};
+  // Distinct monotonic Darwin thread IDs above Linux pid_max (4M) so pooled host pthreads
+  // never assign the same thread_selfid/THREAD_IDENTIFIER_INFO to consecutive guest threads.
+  static std::atomic<uint64_t> g_next_guest_tid{uint64_t{1} << 24};
   memset(th, 0, offsetof(ThreadHost, fast_q));
   th->fast_uc.uc_mcontext.fault_address = 0;
   th->magic = ThreadHost::kMagic;
@@ -1272,6 +1350,13 @@ static void init_thread_host_fields(ThreadHost* th, uint64_t x18, uint64_t tpidr
   th->cpu_register = cpu_topo::cpu_register(topo, cpu_topo::thread_cpu(topo, threads.fetch_add(1)));
   th->startup_lock = 0;
   th->unstarted = 0;
+  th->guest_tid = (tid == getpid()) ? static_cast<uint64_t>(tid)
+                                    : g_next_guest_tid.fetch_add(1, std::memory_order_relaxed);
+  th->base_user_us = base_user_us;
+  th->base_sys_us = base_sys_us;
+  th->base_cpu_ticks = base_cpu_ticks;
+  __atomic_store_n(&th->thread_gen, g_next_thread_gen.fetch_add(1, std::memory_order_relaxed),
+                   __ATOMIC_RELEASE);
 }
 
 void thread_reprepare(ThreadHost* th, uint32_t dmask) {
@@ -1279,11 +1364,23 @@ void thread_reprepare(ThreadHost* th, uint32_t dmask) {
   const uint64_t tpidr = th->host_tpidr;
   const int32_t tid = th->host_tid;
   const int32_t saved_nice = th->nice_delta;
-  init_thread_host_fields(th, x18, tpidr, tid, saved_nice);
+  uint64_t base_user_us = 0, base_sys_us = 0;
+  read_self_cpu_us(&base_user_us, &base_sys_us);
+  uint64_t base_cpu_ticks = 0;
+  struct timespec ts{};
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
+    base_cpu_ticks = static_cast<uint64_t>(ts.tv_sec) * commpage::kFrequency +
+                     static_cast<uint64_t>(ts.tv_nsec) * commpage::kTimebaseDenom /
+                         commpage::kTimebaseNumer;
+  }
   dmask &= ~kUncatchableDarwinMask;
-  th->guest_sigmask = dmask;
-  g_tls_th = th;
-  live_add(th);
+  {
+    RetiredHold h;
+    init_thread_host_fields(th, x18, tpidr, tid, saved_nice, base_user_us, base_sys_us, base_cpu_ticks);
+    th->guest_sigmask = dmask;
+    g_tls_th = th;
+    live_add(th);
+  }
   // thread_park_prepare blocked kDump/kSuspend/kTerminate and every deliverable signal, so a
   // single SIG_UNBLOCK restores both internal signals and the new thread's unmasked Darwin set.
   sigset_t unblock{};
@@ -1317,7 +1414,7 @@ ThreadHost* thread_prepare() {
   asm volatile("mov %0, x18" : "=r"(x18));
   uint64_t tpidr;
   asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
-  init_thread_host_fields(th, x18, tpidr, static_cast<int32_t>(gettid()), INT32_MIN);
+  init_thread_host_fields(th, x18, tpidr, static_cast<int32_t>(gettid()), INT32_MIN, 0, 0, 0);
   g_tls_th = th;
   live_add(th);
   stack_t ss{};

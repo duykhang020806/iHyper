@@ -382,7 +382,16 @@ Sys persona_call(Ctx& c, const uint64_t* a) {
 
 
 
+thread_local int32_t t_iopol[32]{};
+thread_local bool t_iopol_dirty = false;
+
 }  // namespace
+
+void reset_thread_iopol() {
+  if (!t_iopol_dirty) return;
+  memset(t_iopol, 0, sizeof t_iopol);
+  t_iopol_dirty = false;
+}
 
 int32_t audit_auid_of(int32_t asid) {
   auto* t = audit_table();
@@ -688,15 +697,18 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // IOPOL_CMD_GET 1, IOPOL_CMD_SET 2.
       // Scope: IOPOL_SCOPE_PROCESS 0, IOPOL_SCOPE_THREAD 1, IOPOL_SCOPE_DARWIN_BG 2.
       static std::atomic<int32_t> g_iopol[3][32]{};
-      thread_local int32_t t_iopol[32]{};
       if (!a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
       int32_t p[3];
       if (!copy_in(p, a[1], sizeof p)) { *out = Sys::fail(d::EFAULT_); return true; }
       int32_t scope = p[0], type = p[1], policy = p[2];
       if (scope < 0 || scope > 2 || type < 0 || type >= 32) { *out = Sys::fail(d::EINVAL_); return true; }
       if (a[0] == 2) {
-        if (scope == 1) t_iopol[type] = policy;
-        else g_iopol[scope][type].store(policy, std::memory_order_relaxed);
+        if (scope == 1) {
+          t_iopol[type] = policy;
+          t_iopol_dirty = true;
+        } else {
+          g_iopol[scope][type].store(policy, std::memory_order_relaxed);
+        }
       } else if (a[0] == 1) {
         int32_t v = scope == 1 ? t_iopol[type] : g_iopol[scope][type].load(std::memory_order_relaxed);
         if (!copy_out(a[1] + 8, &v, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
@@ -902,7 +914,10 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
                 static_cast<uint64_t>(ts.tv_nsec) * commpage::kTimebaseDenom /
                     commpage::kTimebaseNumer;
       }
-      *out = Sys::ok(ticks ? ticks : 1);
+      ThreadHost* th = self_thread();
+      const uint64_t base = th ? th->base_cpu_ticks : 0;
+      const uint64_t delta = ticks > base ? ticks - base : 0;
+      *out = Sys::ok(delta ? delta : 1);
       return true;
     }
     case B_thread_selfcounts:

@@ -47,6 +47,8 @@ uint64_t mach(Ctx& c, int num, const uint64_t* a);
 
 // In a forked child: forget the parent's psynch mutex handoffs.
 void reset_sync_after_fork();
+// Resets per-thread IOPOL_SCOPE_THREAD overrides when reusing a pooled host pthread.
+void reset_thread_iopol();
 bool synthetic_device(const char* host_path);
 bool is_anonymous_pipe(int fd);
 int guest_pipe2(int* fds, int flags);

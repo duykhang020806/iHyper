@@ -3201,6 +3201,11 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+void clear_thread_cred() {
+  t_assumed_by = 0;
+  t_cred = {};
+}
+
 int set_groups(const uint32_t* gids, uint32_t n) {
   uint32_t kept[16];
   uint32_t k = 0;

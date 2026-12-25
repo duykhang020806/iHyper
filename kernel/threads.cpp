@@ -21,6 +21,8 @@
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "log.h"
+#include "path.h"
+#include "proc.h"
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
@@ -278,7 +280,14 @@ void try_park_guest_thread(ThreadHost* th) {
   if (slot_idx < 0) return;
 
   IdleSlot& slot = g_pool_slots[slot_idx];
-  thread_park_prepare(th);
+  // Clear guest-owned host TLS before parking so credentials, thread cwd, and I/O policy
+  // never leak to the next logical guest pthread reusing this host thread.
+  path::thread_cwd_clear();
+  proc::clear_thread_cred();
+  trap::reset_thread_iopol();
+  t_nice = INT32_MIN;
+  t_qos_state = 0;
+  const bool can_park = thread_park_prepare(th);
 
   auto retire_and_exit = [&]() __attribute__((noreturn)) {
     thread_retire_parked(th);
@@ -289,7 +298,7 @@ void try_park_guest_thread(ThreadHost* th) {
   bool drained = false;
   {
     Hold h(g_pool_lock);
-    if (g_pool_draining) {
+    if (!can_park || g_pool_draining) {
       slot.th = nullptr;
       slot.state.store(kPoolFree, std::memory_order_release);
       drained = true;
@@ -846,8 +855,11 @@ void after_fork(bool child) {
   new (&g_pool_lock) Lock();
   ThreadHost* self = self_thread();
   for (auto& slot : g_pool_slots) {
+    // Only kPoolClaiming/kPoolIdle/kPoolExit own slot.th (kPoolRun transferred ownership
+    // out of the pool before the thread could re-enter guest code or g_retired).
     uint32_t st = slot.state.load(std::memory_order_relaxed);
-    if (st != kPoolFree && slot.th && slot.th != self) thread_discard_forked(slot.th);
+    if ((st == kPoolClaiming || st == kPoolIdle || st == kPoolExit) && slot.th && slot.th != self)
+      thread_discard_forked(slot.th);
     slot.th = nullptr;
     slot.state.store(kPoolFree, std::memory_order_relaxed);
   }
@@ -926,9 +938,9 @@ void kevent_request(bool manager) {
 }
 
 namespace {
-int start(Start* s) {
-  if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
-  // Fast path: reuse an idle host guest thread from g_pool_slots without clone()/mmap().
+int start(Start& s) {
+  if (ThreadHost* cur = current_thread()) s.sigmask = cur->guest_sigmask;
+  // Fast path: reuse an idle host guest thread from g_pool_slots without clone()/mmap()/new.
   int slot_idx = -1;
   uint32_t ready_before = 0;
   {
@@ -937,7 +949,10 @@ int start(Start* s) {
       for (int i = 0; i < kMaxIdleThreads; ++i) {
         if (g_pool_slots[i].state.load(std::memory_order_relaxed) == kPoolIdle) {
           ready_before = g_pool_slots[i].ready.load(std::memory_order_relaxed);
-          g_pool_slots[i].work = *s;
+          // Transfer ThreadHost ownership out of the pool before waking the thread so a
+          // concurrent fork() cannot unmap a block that moves on to g_live or g_retired.
+          g_pool_slots[i].th = nullptr;
+          g_pool_slots[i].work = s;
           g_pool_slots[i].state.store(kPoolRun, std::memory_order_release);
           slot_idx = i;
           break;
@@ -946,33 +961,28 @@ int start(Start* s) {
     }
   }
   if (slot_idx >= 0) {
-    delete s;
     IdleSlot& slot = g_pool_slots[slot_idx];
     futex(&slot.state, FUTEX_WAKE_PRIVATE, 1);
     while (slot.ready.load(std::memory_order_acquire) == ready_before)
       futex(&slot.ready, FUTEX_WAIT_PRIVATE, static_cast<int>(ready_before));
     Hold h(g_pool_lock);
-    slot.th = nullptr;
     slot.state.store(kPoolFree, std::memory_order_release);
     return 0;
   }
 
   sem_t ready;
-  if (sem_init(&ready, 0, 0)) {
-    int err = errno;
-    delete s;
-    return err;
-  }
-  s->ready = &ready;
+  if (sem_init(&ready, 0, 0)) return errno;
+  auto* heap_s = new Start(s);
+  heap_s->ready = &ready;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&attr, 64 * 1024);
   pthread_t t;
-  int err = create_guest_thread(&t, &attr, host_thread_main, s);
+  int err = create_guest_thread(&t, &attr, host_thread_main, heap_s);
   pthread_attr_destroy(&attr);
   if (err) {
-    delete s;
+    delete heap_s;
   } else {
     // A decoder may query the port as soon as pthread_create returns. The host pthread
     // existing is not enough: thread_prepare must have registered it and the child must
@@ -986,16 +996,16 @@ int start(Start* s) {
 }  // namespace
 
 int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t initial_policy_state) {
-  auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
-  s->initial_policy_state = initial_policy_state;
-  s->suspended = suspended;
+  Start s{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  s.initial_policy_state = initial_policy_state;
+  s.suspended = suspended;
   return start(s);
 }
 
 int spawn_state(const GuestState& st, uint32_t port) {
-  auto* s = new Start{GuestRegs{}, port, ipc::kobject_key(port, mig::Kobj::kThread)};
-  s->whole_state = true;
-  s->state = st;
+  Start s{GuestRegs{}, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  s.whole_state = true;
+  s.state = st;
   return start(s);
 }
 

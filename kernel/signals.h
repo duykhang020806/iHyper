@@ -96,6 +96,15 @@ struct ThreadHost {
   // startup_lock serializes the unstarted -> started transition with peer thread_set_mach_voucher.
   int32_t startup_lock;
   int32_t unstarted;
+  // Monotonic logical-thread generation (0 while retired/parked) so concurrent
+  // thread_suspend_port/thread_terminate_port stop immediately when a host thread recycles.
+  uint64_t thread_gen;
+  // Distinct logical Darwin thread identifier (B_thread_selfid / THREAD_IDENTIFIER_INFO).
+  uint64_t guest_tid;
+  // Per-logical-thread CPU accounting baselines captured when reusing a pooled host pthread.
+  uint64_t base_user_us;
+  uint64_t base_sys_us;
+  uint64_t base_cpu_ticks;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -133,8 +142,9 @@ uint32_t live_threads(LiveThread* out, uint32_t max);
 // it is gone.
 void thread_retire();
 // Idle guest-thread pool lifecycle (threads.cpp): unlist from live table & block signals
-// while parked, reinitialize ThreadHost & unmask signals on reuse, or retire/discard on exit/fork.
-void thread_park_prepare(ThreadHost* th);
+// while parked (returns false if deliverable host signals are pending so the host exits),
+// reinitialize ThreadHost & unmask signals on reuse, or retire/discard on exit/fork.
+bool thread_park_prepare(ThreadHost* th);
 void thread_reprepare(ThreadHost* th, uint32_t dmask);
 void thread_retire_parked(ThreadHost* th);
 void thread_discard_forked(ThreadHost* th);
