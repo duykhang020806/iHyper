@@ -2,6 +2,7 @@
 """Check that a command line panel.py cannot run says so instead of crashing."""
 import os
 import socket
+import struct
 import sys
 import threading
 import unittest
@@ -161,6 +162,51 @@ class PanelArgumentsTest(unittest.TestCase):
             frames.return_value.cond = threading.Condition()
             panel.main(["sleep", "0"])
             self.assertEqual(client.fileno(), -1)
+
+    def test_pinch_sends_two_finger_down_move_up_sequence(self):
+        for argv, seconds in ((["pinch", "0.5", "0.5", "0.1", "0.3"], 0.3),
+                              (["pinch", "0.5", "0.5", "0.3", "0.1", "0.2"], 0.2)):
+            with self.subTest(argv=argv), patch.object(panel, "touch") as touch, patch.object(
+                panel.socket, "create_connection"
+            ), patch.object(panel, "Frames") as frames, patch.object(panel.time, "sleep"):
+                frames.return_value.cond = threading.Condition()
+                panel.main(list(argv))
+                steps = max(2, int(seconds / 0.016))
+                self.assertEqual(touch.call_count, 2 * (steps + 2))
+                # First two events are finger 0 and finger 1 down (phase 0) at r0
+                r0, r1 = float(argv[3]), float(argv[4])
+                self.assertEqual(touch.call_args_list[0].args[1:], (0, 0.5 - r0, 0.5, 0))
+                self.assertEqual(touch.call_args_list[1].args[1:], (0, 0.5 + r0, 0.5, 1))
+                # Last two events are finger 0 and finger 1 up (phase 2) at r1
+                self.assertEqual(touch.call_args_list[-2].args[1:], (2, 0.5 - r1, 0.5, 0))
+                self.assertEqual(touch.call_args_list[-1].args[1:], (2, 0.5 + r1, 0.5, 1))
+
+    def test_rotate_sends_orientation_sensor_packet(self):
+        for name, code in panel.ORIENTATIONS.items():
+            sent = []
+
+            class Sock:
+                def setsockopt(self, *args):
+                    pass
+
+                def sendall(self, data):
+                    sent.append(data)
+
+                def shutdown(self, how):
+                    pass
+
+                def close(self):
+                    pass
+
+            with self.subTest(name=name), patch.object(
+                panel.socket, "create_connection", return_value=Sock()
+            ), patch.object(panel, "Frames") as frames, patch.object(panel.time, "sleep"):
+                frames.return_value.cond = threading.Condition()
+                panel.main(["rotate", name])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(len(sent[0]), 20)
+            magic, sensor, x, y, z = struct.unpack("<2I3f", sent[0])
+            self.assertEqual((magic, sensor, x, y, z), (panel.SENSOR, panel.SENSOR_ORIENTATION, float(code), 0.0, 0.0))
 
 
 if __name__ == "__main__":

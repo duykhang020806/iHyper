@@ -8,6 +8,8 @@
   tools/panel.py tap 0.5 0.5               # coordinates are 0..1 across the panel
   tools/panel.py hold 0.5 0.5 [seconds]    # press and hold (default 0.6 s)
   tools/panel.py swipe 0.5 0.98 0.5 0.4 [seconds]
+  tools/panel.py pinch 0.5 0.5 0.1 0.3 [seconds] # two-finger zoom (default 0.3 s)
+  tools/panel.py rotate portrait|upside-down|landscape-left|landscape-right|face-up|face-down
   tools/panel.py key power|volup|voldown|home   # press and release a button (home: a watch's crown)
   tools/panel.py crown 200                 # turn a watch's Digital Crown (negative: the other way)
   tools/panel.py wake                      # press the side button if the panel is off
@@ -34,6 +36,16 @@ import zlib
 
 FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
 WHEEL = 0x52434449
+SENSOR = 0x4E534449
+SENSOR_ORIENTATION = 5
+ORIENTATIONS = {
+    "portrait": 1,
+    "upside-down": 2,
+    "landscape-left": 3,
+    "landscape-right": 4,
+    "face-up": 5,
+    "face-down": 6,
+}
 SENSOR_RATE = 0x52534449
 KEYBOARD_LEDS, GAMEPAD_LIGHTS, GAMEPAD_MOTOR = 0x4C4B4449, 0x4C474449, 0x56474449
 GAMEPAD_COLOR, GAMEPAD_ENABLE = 0x43474449, 0x45474449
@@ -296,6 +308,22 @@ def parse(argv):
             x1, y1, x2, y2 = positions(argv, i, 4)
             dur, i = _optional_duration(argv, i + 5, 0.3)
             actions.append(("swipe", x1, y1, x2, y2, dur))
+        elif cmd == "pinch":
+            cx, cy, r0, r1 = numbers(argv, i, 4)
+            if (not all(math.isfinite(v) for v in (cx, cy, r0, r1))
+                    or not (0 <= cx <= 1 and 0 <= cy <= 1)
+                    or r0 <= 0 or r1 <= 0
+                    or cx - r0 < 0 or cx + r0 > 1
+                    or cx - r1 < 0 or cx + r1 > 1):
+                sys.exit(__doc__)
+            dur, i = _optional_duration(argv, i + 5, 0.3)
+            actions.append(("pinch", cx, cy, r0, r1, dur))
+        elif cmd == "rotate":
+            name = argument(argv, i)
+            if name not in ORIENTATIONS:
+                sys.exit(__doc__)
+            actions.append(("rotate", name))
+            i += 2
         elif cmd == "wake":
             actions.append(("wake",))
             i += 1
@@ -404,6 +432,23 @@ def _run_panel(s, actions):
                 time.sleep(seconds / steps)
                 touch(s, 1, x1 + (x2 - x1) * k / steps, y1 + (y2 - y1) * k / steps)
             touch(s, 2, x2, y2)
+            acted = True
+        elif cmd == "pinch":
+            _, cx, cy, r0, r1, seconds = action
+            steps = max(2, int(seconds / 0.016))
+            touch(s, 0, cx - r0, cy, 0)
+            touch(s, 0, cx + r0, cy, 1)
+            for k in range(1, steps + 1):
+                time.sleep(seconds / steps)
+                r = r0 + (r1 - r0) * k / steps
+                touch(s, 1, cx - r, cy, 0)
+                touch(s, 1, cx + r, cy, 1)
+            touch(s, 2, cx - r1, cy, 0)
+            touch(s, 2, cx + r1, cy, 1)
+            acted = True
+        elif cmd == "rotate":
+            orient = ORIENTATIONS[action[1]]
+            s.sendall(struct.pack("<2I3f", SENSOR, SENSOR_ORIENTATION, float(orient), 0.0, 0.0))
             acted = True
         elif cmd == "wake":  # the side button, if the panel is off
             with frames.cond:

@@ -23,6 +23,14 @@ class ParseTest(unittest.TestCase):
                          [("swipe", 0.5, 0.98, 0.5, 0.4, 0.3)])
         self.assertEqual(panel.parse(["swipe", "0.5", "0.98", "0.5", "0.4", "0.2"]),
                          [("swipe", 0.5, 0.98, 0.5, 0.4, 0.2)])
+        self.assertEqual(panel.parse(["pinch", "0.5", "0.5", "0.1", "0.3"]),
+                         [("pinch", 0.5, 0.5, 0.1, 0.3, 0.3)])
+        self.assertEqual(panel.parse(["pinch", "0.5", "0.5", "0.3", "0.1", "0.5"]),
+                         [("pinch", 0.5, 0.5, 0.3, 0.1, 0.5)])
+        self.assertEqual(panel.parse(["pinch", "0.5", "0.5", "0.1", "0.3", "shot", "z.png"]),
+                         [("pinch", 0.5, 0.5, 0.1, 0.3, 0.3), ("shot", "z.png")])
+        self.assertEqual(panel.parse(["rotate", "landscape-left"]),
+                         [("rotate", "landscape-left")])
         self.assertEqual(panel.parse(["wake"]), [("wake",)])
         self.assertEqual(panel.parse(["key", "power"]), [("key", "power")])
         self.assertEqual(panel.parse(["crown", "200"]), [("crown", 200.0)])
@@ -36,7 +44,10 @@ class ParseTest(unittest.TestCase):
     def test_a_position_off_the_panel_is_refused(self):
         for argv in (["tap", "2", "0.5"], ["tap", "-0.1", "0.5"],
                      ["hold", "2", "0.5"], ["hold", "0.5", "-0.1"],
-                     ["swipe", "0", "0", "1.2", "1"], ["tap", "nan", "0.5"]):
+                     ["swipe", "0", "0", "1.2", "1"], ["tap", "nan", "0.5"],
+                     ["pinch", "0.5", "0.5", "0", "0.2"], ["pinch", "0.5", "0.5", "0.1", "0.6"],
+                     ["pinch", "0.1", "0.5", "0.2", "0.1"], ["pinch", "0.5", "1.2", "0.1", "0.2"],
+                     ["pinch", "0.5", "0.5", "-0.1", "0.2"], ["pinch", "nan", "0.5", "0.1", "0.2"]):
             with self.subTest(argv=argv):
                 with self.assertRaises(SystemExit) as caught:
                     panel.parse(list(argv))
@@ -48,6 +59,9 @@ class ParseTest(unittest.TestCase):
                      ["hold", "0.5", "0.5", "1.2.3"],
                      ["swipe", "0", "0", "1", "1", "0"],
                      ["swipe", "0", "0", "1", "1", "-1"],
+                     ["pinch", "0.5", "0.5", "0.1", "0.3", "0"],
+                     ["pinch", "0.5", "0.5", "0.1", "0.3", "-1"],
+                     ["pinch", "0.5", "0.5", "0.1", "0.3", "1.2.3"],
                      ["sleep", "-1"], ["sleep", "nan"],
                      ["watch", "/tmp", "1.2.3"], ["watch", "/nonexistent-idroid-dir", "1.2.3"]):
             with self.subTest(argv=argv):
@@ -69,7 +83,9 @@ class ParseTest(unittest.TestCase):
                      ["hold"], ["hold", "0.5"], ["hold", "0.5", "0.5", "abc"],
                      ["hold", "0.5", "0.5", "0"], ["hold", "0.5", "0.5", "-1"],
                      ["swipe", "0", "0", "1"], ["swipe", "0", "0", "1", "1", "abc"],
-                     ["swipe", "0", "0", "1", "1", "0"], ["key", "nope"], ["key"],
+                     ["swipe", "0", "0", "1", "1", "0"], ["pinch"], ["pinch", "0.5", "0.5", "0.1"],
+                     ["pinch", "0.5", "0.5", "0.1", "0.6"], ["pinch", "0.5", "0.5", "0.1", "0.3", "0"],
+                     ["rotate"], ["rotate", "diagonal"], ["key", "nope"], ["key"],
                      ["crown"], ["watch"], ["watch", "/nonexistent-idroid-dir"],
                      ["save"], ["save", "/tmp", "0"], ["sleep"], ["sleep", "x"],
                      ["watch", "/tmp", "1.2.3"],
