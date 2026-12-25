@@ -56,6 +56,7 @@ struct Waiter {
 };
 struct Table {
   shm::Lock lock;
+  std::atomic<uint32_t> active_entries;
   SemSet sets[kSets];
   Adjustment undo[1024];
   Waiter waiters[1024];
@@ -80,8 +81,14 @@ bool permitted(const Info& i, const proc::Cred& c, int mask) {
 }
 
 void clear_undo(int id, int index = -1) {
-  for (auto& u : table->undo)
-    if (u.pid && u.id == id && (index < 0 || index == u.index)) u = {};
+  uint32_t removed = 0;
+  for (auto& u : table->undo) {
+    if (u.pid && u.id == id && (index < 0 || index == u.index)) {
+      u = {};
+      ++removed;
+    }
+  }
+  if (removed) table->active_entries.fetch_sub(removed, std::memory_order_release);
 }
 
 // Reserve all undo entries before committing any of the batch.
@@ -101,12 +108,26 @@ int adjust(int32_t pid, int id, const std::array<int, kSems>& deltas) {
     if (delta) ++need;
   }
   if (free < need) return d::ENOSPC_;
-  for (auto& u : table->undo) if (u.pid == pid && u.id == id) u = {};
+  uint32_t removed = 0;
+  for (auto& u : table->undo) {
+    if (u.pid == pid && u.id == id) {
+      u = {};
+      ++removed;
+    }
+  }
   int pos = 0;
+  uint32_t added = 0;
   for (int i = 0; i < kSems; ++i) {
     if (!next[i]) continue;
     while (table->undo[pos].pid) ++pos;
     table->undo[pos++] = {pid, id, i, next[i]};
+    ++added;
+  }
+  if (added != removed) {
+    if (added > removed)
+      table->active_entries.fetch_add(added - removed, std::memory_order_release);
+    else
+      table->active_entries.fetch_sub(removed - added, std::memory_order_release);
   }
   return 0;
 }
@@ -115,9 +136,15 @@ int adjust(int32_t pid, int id, const std::array<int, kSems>& deltas) {
 void init() { table = shm::make<Table>(); }
 
 void release(int32_t pid) {
-  if (!table || pid <= 0) return;
+  if (!table || pid <= 0 || table->active_entries.load(std::memory_order_acquire) == 0) return;
   shm::Hold h(table->lock);
-  for (auto& w : table->waiters) if (w.pid == pid) w = {};
+  uint32_t removed = 0;
+  for (auto& w : table->waiters) {
+    if (w.pid == pid) {
+      w = {};
+      ++removed;
+    }
+  }
   for (auto& u : table->undo) {
     if (u.pid != pid) continue;
     if (auto* s = lookup(u.id)) {
@@ -126,7 +153,9 @@ void release(int32_t pid) {
       shm::wake_all(&s->changed);
     }
     u = {};
+    ++removed;
   }
+  if (removed) table->active_entries.fetch_sub(removed, std::memory_order_release);
 }
 
 Sys get(int32_t key, int count, int flags) {
@@ -243,7 +272,10 @@ Sys operate(int id, uint64_t addr, int count) {
       // possibly reused waiter slot or consuming the restored value.
       if (proc::ending()) return Sys::fail(d::EINTR_);
       s = lookup(id);
-      if (waiter) *waiter = {};
+      if (waiter) {
+        if (waiter->pid) table->active_entries.fetch_sub(1, std::memory_order_release);
+        *waiter = {};
+      }
       if (!s) return Sys::fail(waiter ? kRemoved : d::EINVAL_);
       if (!permitted(s->info, cred, 2)) return Sys::fail(d::EACCES_);
       if (interrupted || thread_ending()) return Sys::fail(d::EINTR_);
@@ -261,6 +293,7 @@ Sys operate(int id, uint64_t addr, int count) {
           for (auto& w : table->waiters) {
             if (w.pid) continue;
             w = {pid, id, index, delta == 0};
+            table->active_entries.fetch_add(1, std::memory_order_release);
             waiter = &w;
             break;
           }

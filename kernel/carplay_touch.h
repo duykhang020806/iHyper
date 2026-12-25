@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -83,12 +84,12 @@ struct TouchQueue {
   TouchFrame frames[capacity];
   unsigned head, count;
   int source, last_source;
-  int32_t producer_pid;  // guest PID, retained until the reader has been woken
+  std::atomic<int32_t> producer_pid;  // guest PID, retained until the reader has been woken
 
   // A new connection can replace the old one before its close arrives.
   // Never reuse buffered touches or let a stale close detach the replacement.
   int attach(int32_t pid) {
-    producer_pid = pid;
+    producer_pid.store(pid, std::memory_order_release);
     last_source = last_source == INT32_MAX ? 1 : last_source + 1;
     source = last_source;
     head = count = 0;
@@ -98,16 +99,16 @@ struct TouchQueue {
   // A reaper may recover the shared lock after the producer cleared
   // source but died during wake. Repeat the wake in that case as well.
   bool release_process(int32_t pid, auto wake) {
-    if (pid <= 0 || pid != producer_pid) return false;
+    if (pid <= 0 || pid != producer_pid.load(std::memory_order_relaxed)) return false;
     source = 0;
     head = count = 0;
     wake();
-    producer_pid = 0;
+    producer_pid.store(0, std::memory_order_release);
     return true;
   }
 
   bool detach(int owner, auto wake) {
-    return owner && owner == source && release_process(producer_pid, wake);
+    return owner && owner == source && release_process(producer_pid.load(std::memory_order_relaxed), wake);
   }
 
   bool push(int owner, const TouchFrame& frame) {
