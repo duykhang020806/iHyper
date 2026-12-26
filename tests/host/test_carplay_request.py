@@ -135,13 +135,14 @@ STUBS.update({
         public LocalSocket accept() throws java.io.IOException { throw new java.io.IOException(); }
         public void close() throws java.io.IOException {}
     """,
-    "android.system.OsConstants": "public static final int ENOENT=2; public static boolean S_ISSOCK(int m){return false;}",
+    "android.system.OsConstants": "public static final int ENOENT=2, SHUT_RDWR=2; public static boolean S_ISSOCK(int m){return false;}",
     "android.system.ErrnoException": "public int errno = OsConstants.ENOENT;",
     "android.system.StructStat": "public int st_mode, st_uid;",
     "android.system.Os": """
         public static StructStat lstat(String p) throws ErrnoException { throw new ErrnoException(); }
         public static StructStat fstat(java.io.FileDescriptor fd) throws ErrnoException { throw new AssertionError(); }
         public static void close(java.io.FileDescriptor fd) throws ErrnoException { throw new AssertionError(); }
+        public static void shutdown(java.io.FileDescriptor fd, int how) throws ErrnoException {}
     """,
 })
 STUBS["android.content.Context"] = STUBS["android.content.Context"].replace(
@@ -605,3 +606,116 @@ class CarPlayRequestTest(unittest.TestCase):
             subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
                             *folder.glob("*.java"), *sources], check=True)
             subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.RequestReplay"], check=True, timeout=15)
+
+    def test_stop_shuts_down_blocked_bind_listener(self):
+        stubs = dict(STUBS)
+        stubs["android.net.LocalSocket"] = """
+            public static final int SOCKET_STREAM = 1;
+            public static volatile LocalSocket lastBound;
+            public final java.io.FileDescriptor fd = new java.io.FileDescriptor();
+            public final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+            public volatile String closedByThread;
+            public LocalSocket(int type) {}
+            public void bind(LocalSocketAddress addr) { lastBound = this; }
+            public java.io.FileDescriptor getFileDescriptor() { return fd; }
+            public java.io.FileDescriptor[] getAncillaryFileDescriptors() { return null; }
+            public void setSoTimeout(int ms) {}
+            public LocalSocket getPeerCredentials() { return this; }
+            public int getUid() { return 42; }
+            public java.io.InputStream getInputStream() { return new java.io.ByteArrayInputStream(new byte[0]); }
+            public java.io.OutputStream getOutputStream() { return new java.io.ByteArrayOutputStream(); }
+            public void close() throws java.io.IOException {
+                closedByThread = Thread.currentThread().getName();
+                closed.countDown();
+            }
+        """
+        stubs["android.net.LocalServerSocket"] = """
+            public static volatile LocalServerSocket lastListener;
+            public final java.io.FileDescriptor fd;
+            public final java.util.concurrent.CountDownLatch accepting = new java.util.concurrent.CountDownLatch(1);
+            public final java.util.concurrent.CountDownLatch woken = new java.util.concurrent.CountDownLatch(1);
+            public final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+            public volatile String closedByThread;
+            public volatile boolean closedOutsideAcceptThread;
+            public LocalServerSocket(java.io.FileDescriptor fd) throws java.io.IOException {
+                this.fd = fd;
+                lastListener = this;
+            }
+            public LocalSocket accept() throws java.io.IOException {
+                accepting.countDown();
+                try {
+                    if (!woken.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                        throw new AssertionError("accept() stayed blocked: shutdown(SHUT_RDWR) was not called");
+                    }
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                throw new java.io.IOException("shut down");
+            }
+            public void close() throws java.io.IOException {
+                closedByThread = Thread.currentThread().getName();
+                if (!"carplay-bind".equals(closedByThread)) closedOutsideAcceptThread = true;
+                closed.countDown();
+            }
+        """
+        stubs["android.system.Os"] = """
+            public static volatile java.io.FileDescriptor lastShutdownFd;
+            public static volatile int lastShutdownHow = -1;
+            public static StructStat lstat(String p) throws ErrnoException { throw new ErrnoException(); }
+            public static StructStat fstat(java.io.FileDescriptor fd) throws ErrnoException { throw new AssertionError(); }
+            public static void close(java.io.FileDescriptor fd) throws ErrnoException { throw new AssertionError(); }
+            public static void shutdown(java.io.FileDescriptor fd, int how) throws ErrnoException {
+                lastShutdownFd = fd;
+                lastShutdownHow = how;
+                android.net.LocalServerSocket l = android.net.LocalServerSocket.lastListener;
+                if (l != null && l.fd == fd && how == OsConstants.SHUT_RDWR) l.woken.countDown();
+            }
+        """
+        driver = """package dev.idroid.panel;
+import android.content.Context;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.system.Os;
+import android.system.OsConstants;
+import java.util.concurrent.TimeUnit;
+
+public class BindShutdownReplay {
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) throws Exception {
+        Context app = new Context();
+        CarPlay.configure(app, true);
+        BluetoothHandoff.Target target = CarPlay.handoffTarget();
+        target.handoff("DIRECT-CAR", "pass1234", "192.0.2.1", 7000);
+        CarPlay.approve(CarPlay.requestSession());
+
+        LocalSocket bound = LocalSocket.lastBound;
+        LocalServerSocket listener = LocalServerSocket.lastListener;
+        check(bound != null && listener != null, "bind server not started");
+        check(listener.accepting.await(5, TimeUnit.SECONDS), "carplay-bind did not enter accept()");
+
+        CarPlay.stop();
+
+        check(Os.lastShutdownFd == bound.fd && Os.lastShutdownHow == OsConstants.SHUT_RDWR,
+                "stop() did not call Os.shutdown(boundFd, SHUT_RDWR)");
+        check(listener.closed.await(5, TimeUnit.SECONDS), "listener was not closed after stop()");
+        check(bound.closed.await(5, TimeUnit.SECONDS), "bound socket was not closed after stop()");
+        check(!listener.closedOutsideAcceptThread, "listener was closed off carplay-bind thread");
+        check("carplay-bind".equals(listener.closedByThread), "listener closed by " + listener.closedByThread);
+        check("carplay-bind".equals(bound.closedByThread), "bound closed by " + bound.closedByThread);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            base = {"ErrnoException": " extends Exception", "LocalSocket": " implements java.io.Closeable"}
+            for qualified, body in stubs.items():
+                package, name = qualified.rsplit(".", 1)
+                decl = f"package {package}; public class {name}{base.get(name, '')} {{{body}}}\n"
+                (folder / (name + ".java")).write_text(decl)
+            (folder / "BindShutdownReplay.java").write_text(driver)
+            sources = [PANEL / (name + ".java") for name in
+                       ("CarPlay", "CarPlayRoute", "BluetoothHandoff", "LocalSocketInput")]
+            subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
+                            *folder.glob("*.java"), *sources], check=True)
+            subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.BindShutdownReplay"], check=True, timeout=15)
