@@ -899,6 +899,7 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.managedcorespotlightd":                        true,
 	"com.apple.spotlightknowledged.importer":                 true,
 	"com.apple.spotlightknowledged.updater":                  true,
+	"com.apple.metadata.mdwrite":                             true,
 	"com.apple.findmy.findmylocateagent":                     true,
 	"com.apple.findmymacmessenger":                           true,
 	"com.apple.ScreenTimeSettingsAgent":                      true,
@@ -939,7 +940,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-16\n"
+const macLaunchdPruneVersion = "mac-17\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
