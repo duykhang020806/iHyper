@@ -614,6 +614,8 @@ class CarPlayRequestTest(unittest.TestCase):
             public static volatile LocalSocket lastBound;
             public final java.io.FileDescriptor fd = new java.io.FileDescriptor();
             public final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+            public final java.util.concurrent.atomic.AtomicInteger closeCount = new java.util.concurrent.atomic.AtomicInteger();
+            public volatile boolean closedOutsideAcceptThread;
             public volatile String closedByThread;
             public LocalSocket(int type) {}
             public void bind(LocalSocketAddress addr) { lastBound = this; }
@@ -625,7 +627,10 @@ class CarPlayRequestTest(unittest.TestCase):
             public java.io.InputStream getInputStream() { return new java.io.ByteArrayInputStream(new byte[0]); }
             public java.io.OutputStream getOutputStream() { return new java.io.ByteArrayOutputStream(); }
             public void close() throws java.io.IOException {
-                closedByThread = Thread.currentThread().getName();
+                String who = Thread.currentThread().getName();
+                closedByThread = who;
+                if (!"carplay-bind".equals(who)) closedOutsideAcceptThread = true;
+                closeCount.incrementAndGet();
                 closed.countDown();
             }
         """
@@ -635,6 +640,7 @@ class CarPlayRequestTest(unittest.TestCase):
             public final java.util.concurrent.CountDownLatch accepting = new java.util.concurrent.CountDownLatch(1);
             public final java.util.concurrent.CountDownLatch woken = new java.util.concurrent.CountDownLatch(1);
             public final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+            public final java.util.concurrent.atomic.AtomicInteger closeCount = new java.util.concurrent.atomic.AtomicInteger();
             public volatile String closedByThread;
             public volatile boolean closedOutsideAcceptThread;
             public LocalServerSocket(java.io.FileDescriptor fd) throws java.io.IOException {
@@ -655,6 +661,7 @@ class CarPlayRequestTest(unittest.TestCase):
             public void close() throws java.io.IOException {
                 closedByThread = Thread.currentThread().getName();
                 if (!"carplay-bind".equals(closedByThread)) closedOutsideAcceptThread = true;
+                closeCount.incrementAndGet();
                 closed.countDown();
             }
         """
@@ -701,8 +708,38 @@ public class BindShutdownReplay {
         check(listener.closed.await(5, TimeUnit.SECONDS), "listener was not closed after stop()");
         check(bound.closed.await(5, TimeUnit.SECONDS), "bound socket was not closed after stop()");
         check(!listener.closedOutsideAcceptThread, "listener was closed off carplay-bind thread");
+        check(!bound.closedOutsideAcceptThread, "bound socket was closed off carplay-bind thread");
+        check(listener.closeCount.get() == 1, "listener closeCount=" + listener.closeCount.get());
+        check(bound.closeCount.get() == 1, "bound closeCount=" + bound.closeCount.get());
         check("carplay-bind".equals(listener.closedByThread), "listener closed by " + listener.closedByThread);
         check("carplay-bind".equals(bound.closedByThread), "bound closed by " + bound.closedByThread);
+
+        // If the bind listener exits on its own (accept failure), it detaches server/bound
+        // before closing so stop() does not call Os.shutdown() on a closed descriptor and a
+        // subsequent handoff can start a fresh listener.
+        Os.lastShutdownFd = null;
+        Os.lastShutdownHow = -1;
+        CarPlay.configure(app, true);
+        BluetoothHandoff.Target t2 = CarPlay.handoffTarget();
+        t2.handoff("DIRECT-CAR-2", "pass1234", "192.0.2.1", 7000);
+        CarPlay.approve(CarPlay.requestSession());
+        LocalSocket bound2 = LocalSocket.lastBound;
+        LocalServerSocket listener2 = LocalServerSocket.lastListener;
+        check(listener2 != listener && listener2.accepting.await(5, TimeUnit.SECONDS), "second listener not accepting");
+        listener2.woken.countDown(); // simulate spontaneous accept() IOException
+        check(listener2.closed.await(5, TimeUnit.SECONDS), "failed listener did not close");
+        check(bound2.closed.await(5, TimeUnit.SECONDS), "failed bound socket did not close");
+        // A later handoff recreates the listener instead of reusing the dead one.
+        BluetoothHandoff.Target t3 = CarPlay.handoffTarget();
+        t3.handoff("DIRECT-CAR-3", "pass1234", "192.0.2.2", 7000);
+        CarPlay.approve(CarPlay.requestSession());
+        LocalServerSocket listener3 = LocalServerSocket.lastListener;
+        check(listener3 != listener2 && listener3.accepting.await(5, TimeUnit.SECONDS), "replacement listener not started");
+        CarPlay.stop();
+        check(listener3.closed.await(5, TimeUnit.SECONDS), "replacement listener not closed on stop");
+        check(LocalSocket.lastBound.closed.await(5, TimeUnit.SECONDS), "replacement bound socket not closed on stop");
+        check(!LocalSocket.lastBound.closedOutsideAcceptThread && LocalSocket.lastBound.closeCount.get() == 1,
+                "replacement bound socket closed off thread or more than once");
     }
 }
 """

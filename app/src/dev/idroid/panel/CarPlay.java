@@ -736,6 +736,12 @@ final class CarPlay {
                 } catch (IOException | RuntimeException ignored) { }
             }
         } finally {
+            synchronized (this) {
+                if (server == listener) {
+                    server = null;
+                    bound = null;
+                }
+            }
             try { listener.close(); } catch (IOException ignored) { }
             try { socket.close(); } catch (IOException ignored) { }
         }
