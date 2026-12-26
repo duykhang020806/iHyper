@@ -137,12 +137,20 @@ void test_get_and_permissions() {
   check(sv::get(0x2001, 4, 0600).err == d::EINVAL_, "get larger count than existing returns EINVAL");
   check(sv::get(0x2001, 0, 0600).v0 == static_cast<uint64_t>(id), "get count=0 opens existing set");
 
-  // Group member can read (0400) but cannot write (0200).
+  // Group member can read (0400) and run wait-for-zero semop, but cannot alter (0200).
   reset_identity(2000, 1000, 102);
   check(!sv::get(0x2001, 3, 0400).err, "group member can open read-only");
   check(sv::get(0x2001, 3, 0600).err == d::EACCES_, "group member denied write access");
   check(sv::control(id, 0, GetVal, 0).err == 0, "group member allowed GETVAL");
   check(sv::control(id, 0, SetVal, 1).err == d::EACCES_, "group member denied SETVAL");
+  Op wait_zero[1] = {{0, 0, 0}};
+  check(!sv::operate(id, reinterpret_cast<uint64_t>(wait_zero), 1).err,
+        "group member allowed wait-for-zero semop with read-only permission");
+  check(!sv::operate(id, 0, 0).err,
+        "group member allowed empty semop with read-only permission");
+  Op mixed_alter[2] = {{0, 0, 0}, {1, 1, 0}};
+  check(sv::operate(id, reinterpret_cast<uint64_t>(mixed_alter), 2).err == d::EACCES_,
+        "group member denied semop batch containing any non-zero delta");
   check(sv::control(id, 0, Remove, 0).err == d::EPERM_, "non-owner denied IPC_RMID");
 
   // Root bypasses mode checks.
@@ -227,7 +235,18 @@ void test_operate_atomicity_and_undo() {
 
   Op bad_idx[1] = {{2, 1, 0}};
   check(sv::operate(id, reinterpret_cast<uint64_t>(bad_idx), 1).err == kBadIndex,
-        "out-of-range op index returns EINVAL(27)");
+        "out-of-range op index returns EFBIG(27)");
+
+  // Out-of-range sem_num after a blocking op must fail with EFBIG immediately rather than
+  // blocking forever and leaking a waiter entry.
+  Op block_then_bad_neg[2] = {{1, -1, 0}, {2, 0, 0}};
+  check(sv::operate(id, reinterpret_cast<uint64_t>(block_then_bad_neg), 2).err == kBadIndex &&
+            sv::control(id, 1, GetNcnt, 0).v0 == 0,
+        "blocking decrement followed by out-of-range index fails immediately with EFBIG");
+  Op block_then_bad_zero[2] = {{0, 0, 0}, {2, 1, 0}};
+  check(sv::operate(id, reinterpret_cast<uint64_t>(block_then_bad_zero), 2).err == kBadIndex &&
+            sv::control(id, 0, GetZcnt, 0).v0 == 0,
+        "blocking wait-for-zero followed by out-of-range index fails immediately with EFBIG");
 
   Op overflow[1] = {{0, 32767, 0}};
   check(sv::operate(id, reinterpret_cast<uint64_t>(overflow), 1).err == d::ERANGE_,
